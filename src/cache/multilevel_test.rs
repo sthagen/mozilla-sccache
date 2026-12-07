@@ -20,7 +20,6 @@ use crate::config::Config;
 use crate::config::PreprocessorCacheModeConfig;
 use bytes::Bytes;
 use std::collections::HashMap;
-use std::env;
 use std::fs;
 use std::io::Cursor;
 use std::sync::Arc;
@@ -219,7 +218,7 @@ impl InMemoryStorage {
 }
 
 #[async_trait]
-impl Storage for InMemoryStorage {
+impl CacheStorage for InMemoryStorage {
     async fn get(&self, key: &str) -> Result<Cache> {
         self.access_log.lock().await.push(format!("get:{}", key));
 
@@ -291,6 +290,9 @@ impl Storage for InMemoryStorage {
         Ok(Duration::ZERO)
     }
 }
+
+#[async_trait]
+impl PreprocessorCacheStorage for InMemoryStorage {}
 
 #[test]
 fn test_multilevel_raw_hit_reads_backend_once() {
@@ -583,25 +585,22 @@ fn test_config_validation_invalid_level_name() {
         .unwrap();
 
     // Set invalid level name
-    unsafe {
-        env::set_var("SCCACHE_MULTILEVEL_CHAIN", "disk,invalid_backend,s3");
-        env::set_var("SCCACHE_DIR", "/tmp/test-cache");
-    }
+    let result = temp_env::with_vars(
+        [
+            ("SCCACHE_MULTILEVEL_CHAIN", Some("disk,invalid_backend,s3")),
+            ("SCCACHE_DIR", Some("/tmp/test-cache")),
+        ],
+        || {
+            let config = Config::load().unwrap();
+            MultiLevelStorage::from_config(&config, runtime.handle())
+        },
+    );
 
-    let config = Config::load().unwrap();
-    let result = MultiLevelStorage::from_config(&config, runtime.handle());
-
-    // Should error with unknown cache level
-    assert!(result.is_err());
-    if let Err(e) = result {
-        let err_msg = format!("{}", e);
-        assert!(err_msg.contains("Unknown cache level") || err_msg.contains("invalid_backend"));
-    }
-
-    unsafe {
-        env::remove_var("SCCACHE_MULTILEVEL_CHAIN");
-        env::remove_var("SCCACHE_DIR");
-    }
+    let err = result
+        .err()
+        .expect("invalid level must be rejected")
+        .to_string();
+    assert_eq!(err, "Unknown cache level: 'invalid_backend'");
 }
 
 #[test]
@@ -663,32 +662,30 @@ fn test_config_level_not_configured() {
         .unwrap();
 
     // Set level without configuration
-    unsafe {
-        env::set_var("SCCACHE_MULTILEVEL_CHAIN", "redis");
-        // Don't set SCCACHE_REDIS_ENDPOINT
-        env::remove_var("SCCACHE_REDIS");
-        env::remove_var("SCCACHE_REDIS_ENDPOINT");
-    }
+    let result = temp_env::with_vars(
+        [
+            ("SCCACHE_MULTILEVEL_CHAIN", Some("redis")),
+            // Don't set SCCACHE_REDIS_ENDPOINT
+            ("SCCACHE_REDIS", None),
+            ("SCCACHE_REDIS_ENDPOINT", None),
+        ],
+        || {
+            let config = Config::load().unwrap();
+            MultiLevelStorage::from_config(&config, runtime.handle())
+        },
+    );
 
-    let config = Config::load().unwrap();
-    let result = MultiLevelStorage::from_config(&config, runtime.handle());
-
-    // Should error with "not configured" or "requires" (when feature disabled)
-    assert!(result.is_err());
-    if let Err(e) = result {
-        let err_msg = format!("{}", e);
-        assert!(
-            err_msg.contains("not configured")
-                || err_msg.contains("missing")
-                || err_msg.contains("requires"),
-            "Expected error about missing config or feature, got: {}",
-            err_msg
-        );
-    }
-
-    unsafe {
-        env::remove_var("SCCACHE_MULTILEVEL_CHAIN");
-    }
+    let err = result
+        .err()
+        .expect("unconfigured level must be rejected")
+        .to_string();
+    #[cfg(feature = "redis")]
+    assert_eq!(
+        err,
+        "Cache level 'redis' specified in SCCACHE_MULTILEVEL_CHAIN but not configured (missing environment variables)"
+    );
+    #[cfg(not(feature = "redis"))]
+    assert_eq!(err, "Cache level 'redis' requires the 'redis' feature");
 }
 
 #[test]
@@ -1069,7 +1066,7 @@ fn test_mixed_readonly_chain_is_readwrite_in_check() {
 struct CheckFailingStorage;
 
 #[async_trait]
-impl Storage for CheckFailingStorage {
+impl CacheStorage for CheckFailingStorage {
     async fn get(&self, _key: &str) -> Result<Cache> {
         Err(anyhow!("intentional check failure"))
     }
@@ -1080,6 +1077,10 @@ impl Storage for CheckFailingStorage {
 
     async fn check(&self) -> Result<CacheMode> {
         Err(anyhow!("intentional check failure"))
+    }
+
+    async fn get_raw(&self, _key: &str) -> Result<Option<Bytes>> {
+        Err(anyhow!("intentional raw read failure"))
     }
 
     fn location(&self) -> String {
@@ -1094,6 +1095,9 @@ impl Storage for CheckFailingStorage {
         Ok(None)
     }
 }
+
+#[async_trait]
+impl PreprocessorCacheStorage for CheckFailingStorage {}
 
 #[test]
 fn test_unavailable_l1_does_not_block_healthy_l0() {
@@ -1339,7 +1343,7 @@ fn test_read_stops_at_first_hit_not_parallel() {
 struct FailingStorage;
 
 #[async_trait]
-impl Storage for FailingStorage {
+impl CacheStorage for FailingStorage {
     async fn get(&self, _key: &str) -> Result<Cache> {
         Ok(Cache::Miss)
     }
@@ -1367,7 +1371,10 @@ impl Storage for FailingStorage {
     async fn max_size(&self) -> Result<Option<u64>> {
         Ok(None)
     }
+}
 
+#[async_trait]
+impl PreprocessorCacheStorage for FailingStorage {
     fn preprocessor_cache_mode_config(&self) -> PreprocessorCacheModeConfig {
         PreprocessorCacheModeConfig::default()
     }
@@ -1615,7 +1622,7 @@ impl NoRawStorage {
 }
 
 #[async_trait]
-impl Storage for NoRawStorage {
+impl CacheStorage for NoRawStorage {
     async fn get(&self, key: &str) -> Result<Cache> {
         self.inner.get(key).await
     }
@@ -1634,6 +1641,9 @@ impl Storage for NoRawStorage {
     // get_raw and put_raw are NOT overridden — they inherit the default
     // no-op implementations from the Storage trait.
 }
+
+#[async_trait]
+impl PreprocessorCacheStorage for NoRawStorage {}
 
 #[test]
 fn test_multilevel_get_raw_finds_first_hit() {
@@ -1679,6 +1689,40 @@ fn test_multilevel_get_raw_finds_first_hit() {
 }
 
 #[test]
+fn test_multilevel_get_raw_backfills_lower_levels() {
+    let runtime = RuntimeBuilder::new_multi_thread()
+        .enable_all()
+        .worker_threads(1)
+        .build()
+        .unwrap();
+
+    let l0 = Arc::new(InMemoryStorage::new());
+    let l1 = Arc::new(InMemoryStorage::new());
+    let storage = MultiLevelStorage::new(vec![
+        l0.clone() as Arc<dyn Storage>,
+        l1.clone() as Arc<dyn Storage>,
+    ]);
+
+    runtime.block_on(async {
+        l1.put("key", CacheWrite::default()).await.unwrap();
+        assert!(l0.get_raw("key").await.unwrap().is_none());
+
+        assert!(storage.get_raw("key").await.unwrap().is_some());
+
+        tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                if l0.get_raw("key").await.unwrap().is_some() {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("L1 raw hit should backfill L0");
+    });
+}
+
+#[test]
 fn test_multilevel_get_raw_skips_levels_without_raw_support() {
     // Verifies that MultiLevelStorage::get_raw gracefully skips a level
     // that inherits the default no-op get_raw (returns Ok(None)) and
@@ -1715,6 +1759,73 @@ fn test_multilevel_get_raw_skips_levels_without_raw_support() {
             "expected hit at L1 after skipping L0 (no raw support)"
         );
     });
+}
+
+#[test]
+fn test_multilevel_get_raw_records_per_level_stats() {
+    let runtime = RuntimeBuilder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let l0 = Arc::new(InMemoryStorage::new());
+    let l1 = Arc::new(InMemoryStorage::new());
+    let storage =
+        MultiLevelStorage::new(vec![l0 as Arc<dyn Storage>, l1.clone() as Arc<dyn Storage>]);
+
+    runtime.block_on(async {
+        l1.put("hit", CacheWrite::default()).await.unwrap();
+        assert!(storage.get_raw("hit").await.unwrap().is_some());
+    });
+
+    let stats = storage.stats();
+    assert_eq!(stats.0[0].hits, 0);
+    assert_eq!(stats.0[0].misses, 1);
+    assert_eq!(stats.0[1].hits, 1);
+    assert_eq!(stats.0[1].misses, 0);
+}
+
+#[test]
+fn test_multilevel_get_raw_continues_after_level_error() {
+    let runtime = RuntimeBuilder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let l0 = Arc::new(CheckFailingStorage);
+    let l1 = Arc::new(InMemoryStorage::new());
+    let storage =
+        MultiLevelStorage::new(vec![l0 as Arc<dyn Storage>, l1.clone() as Arc<dyn Storage>]);
+
+    runtime.block_on(async {
+        l1.put("hit", CacheWrite::default()).await.unwrap();
+        assert!(storage.get_raw("hit").await.unwrap().is_some());
+    });
+
+    let stats = storage.stats();
+    assert_eq!(stats.0[0].hits, 0);
+    assert_eq!(stats.0[0].misses, 1);
+    assert_eq!(stats.0[1].hits, 1);
+    assert_eq!(stats.0[1].misses, 0);
+}
+
+#[test]
+fn test_multilevel_get_raw_records_all_level_misses() {
+    let runtime = RuntimeBuilder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let l0 = Arc::new(InMemoryStorage::new());
+    let l1 = Arc::new(InMemoryStorage::new());
+    let storage = MultiLevelStorage::new(vec![l0 as Arc<dyn Storage>, l1 as Arc<dyn Storage>]);
+
+    runtime.block_on(async {
+        assert!(storage.get_raw("missing").await.unwrap().is_none());
+    });
+
+    let stats = storage.stats();
+    assert_eq!(stats.0[0].hits, 0);
+    assert_eq!(stats.0[0].misses, 1);
+    assert_eq!(stats.0[1].hits, 0);
+    assert_eq!(stats.0[1].misses, 1);
 }
 
 #[test]

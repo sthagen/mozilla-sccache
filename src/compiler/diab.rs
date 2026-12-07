@@ -312,6 +312,7 @@ where
         extra_hash_files: vec![],
         uses_external_assembler: false,
         msvc_show_includes: false,
+        msvc_explicit_language: false,
         profile_generate: false,
         // FIXME: Implement me.
         color_mode: ColorMode::Auto,
@@ -331,14 +332,14 @@ pub async fn preprocess<T>(
 where
     T: CommandCreatorSync,
 {
-    let mut cmd = creator.clone().new_command_sync(executable);
+    let mut cmd = creator
+        .clone()
+        .new_command_with_env(executable, env_vars.iter().cloned());
     cmd.arg("-E")
         .arg(&parsed_args.input)
         .args(&parsed_args.dependency_args)
         .args(&parsed_args.preprocessor_args)
         .args(&parsed_args.common_args)
-        .env_clear()
-        .envs(env_vars.to_vec())
         .current_dir(cwd);
 
     if log_enabled!(Trace) {
@@ -789,6 +790,7 @@ mod test {
             extra_hash_files: vec![],
             uses_external_assembler: false,
             msvc_show_includes: false,
+            msvc_explicit_language: false,
             profile_generate: false,
             color_mode: ColorMode::Auto,
             suppress_rewrite_includes_only: false,

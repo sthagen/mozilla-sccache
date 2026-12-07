@@ -1,6 +1,6 @@
 #![cfg(unix)]
 
-use assert_cmd::Command;
+use assert_cmd::cargo::cargo_bin_cmd;
 use tempfile::tempdir;
 
 use std::{
@@ -18,7 +18,7 @@ use std::{
 struct StopServer(u16);
 impl Drop for StopServer {
     fn drop(&mut self) {
-        let _ = Command::from_std(std::process::Command::new(env!("CARGO_BIN_EXE_sccache")))
+        let _ = cargo_bin_cmd!("sccache")
             .env("SCCACHE_SERVER_PORT", self.0.to_string())
             .env_remove("SCCACHE_SERVER_UDS")
             .arg("--stop-server")
@@ -206,8 +206,7 @@ fn run_sccache(root: &Path, path: &Path, port: u16, client_side: bool) -> std::p
     paths.push(":");
     paths.push(var_os("PATH").unwrap());
 
-    Command::cargo_bin("sccache")
-        .unwrap()
+    cargo_bin_cmd!("sccache")
         .current_dir(root)
         .env("PATH", paths)
         .env("SCCACHE_DIR", root.join("sccache"))

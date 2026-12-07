@@ -13,12 +13,13 @@
 // limitations under the License.
 
 use crate::cache::CacheMode;
+use crate::util::env_var_name_matches;
 #[cfg(target_os = "windows")]
 use crate::util::normalize_win_path;
 use directories::ProjectDirs;
 use fs::File;
 use fs_err as fs;
-#[cfg(any(feature = "dist-client", feature = "dist-server"))]
+#[cfg(any_dist)]
 use serde::ser::Serializer;
 use serde::{
     Deserialize, Serialize,
@@ -26,8 +27,11 @@ use serde::{
 };
 #[cfg(test)]
 use serial_test::serial;
+use std::borrow::Cow;
 use std::env;
+use std::ffi::OsString;
 use std::io::{Read, Write};
+use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 use std::result::Result as StdResult;
 use std::str::FromStr;
@@ -175,13 +179,15 @@ pub fn parse_size(val: &str) -> Option<u64> {
     } else {
         val
     };
-    u64::from_str(val).ok().map(|size| size * multiplier)
+    u64::from_str(val)
+        .ok()
+        .and_then(|size| size.checked_mul(multiplier))
 }
 
-#[cfg(any(feature = "dist-client", feature = "dist-server"))]
+#[cfg(any_dist)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HTTPUrl(reqwest::Url);
-#[cfg(any(feature = "dist-client", feature = "dist-server"))]
+#[cfg(any_dist)]
 impl Serialize for HTTPUrl {
     fn serialize<S>(&self, serializer: S) -> StdResult<S::Ok, S::Error>
     where
@@ -190,7 +196,7 @@ impl Serialize for HTTPUrl {
         serializer.serialize_str(self.0.as_str())
     }
 }
-#[cfg(any(feature = "dist-client", feature = "dist-server"))]
+#[cfg(any_dist)]
 impl<'a> Deserialize<'a> for HTTPUrl {
     fn deserialize<D>(deserializer: D) -> StdResult<Self, D::Error>
     where
@@ -202,7 +208,7 @@ impl<'a> Deserialize<'a> for HTTPUrl {
         Ok(HTTPUrl(url))
     }
 }
-#[cfg(any(feature = "dist-client", feature = "dist-server"))]
+#[cfg(any_dist)]
 fn parse_http_url(url: &str) -> Result<reqwest::Url> {
     use std::net::SocketAddr;
     let url = if let Ok(sa) = url.parse::<SocketAddr>() {
@@ -220,7 +226,7 @@ fn parse_http_url(url: &str) -> Result<reqwest::Url> {
     }
     Ok(url)
 }
-#[cfg(any(feature = "dist-client", feature = "dist-server"))]
+#[cfg(any_dist)]
 impl HTTPUrl {
     pub fn from_url(u: reqwest::Url) -> Self {
         HTTPUrl(u)
@@ -341,6 +347,10 @@ impl From<CacheModeConfig> for CacheMode {
     }
 }
 
+fn gcs_default_rw_mode() -> CacheModeConfig {
+    CacheModeConfig::ReadOnly
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GCSCacheConfig {
@@ -348,8 +358,54 @@ pub struct GCSCacheConfig {
     pub key_prefix: String,
     pub cred_path: Option<String>,
     pub service_account: Option<String>,
+    /// READ_ONLY when unset, as with SCCACHE_GCS_RW_MODE.
+    #[serde(default = "gcs_default_rw_mode")]
     pub rw_mode: CacheModeConfig,
     pub credential_url: Option<String>,
+    /// A bucket to look up when `bucket` misses, typically the bucket of another
+    /// region. Hits are copied into `bucket`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback: Option<GCSFallbackConfig>,
+}
+
+/// The fallback bucket of a GCS cache. It is always read-only, and has no
+/// fallback of its own.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GCSFallbackConfig {
+    pub bucket: String,
+    #[serde(default)]
+    pub key_prefix: String,
+    pub cred_path: Option<String>,
+    pub service_account: Option<String>,
+    pub credential_url: Option<String>,
+}
+
+impl GCSFallbackConfig {
+    /// The config of a read-only GCS cache on the fallback bucket.
+    pub fn cache_config(&self) -> GCSCacheConfig {
+        GCSCacheConfig {
+            bucket: self.bucket.clone(),
+            key_prefix: self.key_prefix.clone(),
+            cred_path: self.cred_path.clone(),
+            service_account: self.service_account.clone(),
+            rw_mode: CacheModeConfig::ReadOnly,
+            credential_url: self.credential_url.clone(),
+            fallback: None,
+        }
+    }
+}
+
+impl From<GCSCacheConfig> for GCSFallbackConfig {
+    fn from(config: GCSCacheConfig) -> Self {
+        GCSFallbackConfig {
+            bucket: config.bucket,
+            key_prefix: config.key_prefix,
+            cred_path: config.cred_path,
+            service_account: config.service_account,
+            credential_url: config.credential_url,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -442,6 +498,8 @@ pub struct RedisCacheConfig {
     #[serde(default, alias = "expiration")]
     pub ttl: u64,
 
+    pub io_timeout_secs: Option<NonZeroU64>,
+
     #[serde(default)]
     pub key_prefix: String,
 
@@ -507,6 +565,26 @@ pub struct COSCacheConfig {
     pub rw_mode: CacheModeConfig,
 }
 
+macro_rules! remote_caches {
+    ($($name:literal),* $(,)?) => {
+        /// Remote cache names, each equal to the cargo feature enabling it.
+        #[deny(unexpected_cfgs)]
+        const REMOTE_CACHES: &[(&str, bool)] = &[$(($name, cfg!(feature = $name))),*];
+    };
+}
+
+remote_caches![
+    "s3",
+    "redis",
+    "memcached",
+    "gcs",
+    "gha",
+    "azure",
+    "webdav",
+    "oss",
+    "cos"
+];
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CacheType {
     Azure(AzureCacheConfig),
@@ -571,59 +649,33 @@ impl CacheConfigs {
         (cache_type, fallback)
     }
 
-    /// Get ordered list of cache types based on configured levels.
-    /// If levels are specified, returns them in order with validation.
-    /// If no levels specified and single remote cache, returns that single cache.
-    /// If no levels and multiple caches, returns error.
-    pub fn get_cache_levels(self) -> Result<Vec<CacheType>> {
-        if let Some(ml_config) = &self.multilevel {
-            // Build caches in the order specified by multilevel chain
-            let mut caches = Vec::new();
-            for level_name in &ml_config.chain {
-                let level_name = level_name.trim();
-                let cache_type = match level_name {
-                    "s3" => self.s3.clone().map(CacheType::S3).ok_or_else(|| {
-                        anyhow!("S3 cache not configured but specified in levels")
-                    })?,
-                    "redis" => self.redis.clone().map(CacheType::Redis).ok_or_else(|| {
-                        anyhow!("Redis cache not configured but specified in levels")
-                    })?,
-                    "memcached" => self
-                        .memcached
-                        .clone()
-                        .map(CacheType::Memcached)
-                        .ok_or_else(|| {
-                            anyhow!("Memcached cache not configured but specified in levels")
-                        })?,
-                    "gcs" => self.gcs.clone().map(CacheType::GCS).ok_or_else(|| {
-                        anyhow!("GCS cache not configured but specified in levels")
-                    })?,
-                    "gha" => self.gha.clone().map(CacheType::GHA).ok_or_else(|| {
-                        anyhow!("GHA cache not configured but specified in levels")
-                    })?,
-                    "azure" => self.azure.clone().map(CacheType::Azure).ok_or_else(|| {
-                        anyhow!("Azure cache not configured but specified in levels")
-                    })?,
-                    "webdav" => self.webdav.clone().map(CacheType::Webdav).ok_or_else(|| {
-                        anyhow!("Webdav cache not configured but specified in levels")
-                    })?,
-                    "oss" => self.oss.clone().map(CacheType::OSS).ok_or_else(|| {
-                        anyhow!("OSS cache not configured but specified in levels")
-                    })?,
-                    "disk" => {
-                        // Disk cache is handled separately in MultiLevelStorage::from_config
-                        // Mark it by continuing - it will be added to the storage list there
-                        continue;
-                    }
-                    _ => bail!("Unknown cache level: {}", level_name),
-                };
-                caches.push(cache_type);
+    /// `Ok(None)` if the cache isn't configured, `Err` if the name is unknown
+    /// or its feature is disabled. The name is case-insensitive.
+    pub fn cache_type_by_name(&self, name: &str) -> Result<Option<CacheType>> {
+        let lower = name.to_ascii_lowercase();
+        match lower.as_str() {
+            #[cfg(feature = "s3")]
+            "s3" => Ok(self.s3.clone().map(CacheType::S3)),
+            #[cfg(feature = "redis")]
+            "redis" => Ok(self.redis.clone().map(CacheType::Redis)),
+            #[cfg(feature = "memcached")]
+            "memcached" => Ok(self.memcached.clone().map(CacheType::Memcached)),
+            #[cfg(feature = "gcs")]
+            "gcs" => Ok(self.gcs.clone().map(CacheType::GCS)),
+            #[cfg(feature = "gha")]
+            "gha" => Ok(self.gha.clone().map(CacheType::GHA)),
+            #[cfg(feature = "azure")]
+            "azure" => Ok(self.azure.clone().map(CacheType::Azure)),
+            #[cfg(feature = "webdav")]
+            "webdav" => Ok(self.webdav.clone().map(CacheType::Webdav)),
+            #[cfg(feature = "oss")]
+            "oss" => Ok(self.oss.clone().map(CacheType::OSS)),
+            #[cfg(feature = "cos")]
+            "cos" => Ok(self.cos.clone().map(CacheType::COS)),
+            _ if REMOTE_CACHES.contains(&(lower.as_str(), false)) => {
+                bail!("Cache level '{name}' requires the '{lower}' feature")
             }
-            Ok(caches)
-        } else {
-            // No levels specified - use single cache (backward compatible)
-            let (cache_type, _) = self.clone().into_fallback();
-            Ok(cache_type.map(|ct| vec![ct]).unwrap_or_default())
+            _ => bail!("Unknown cache level: '{name}'"),
         }
     }
 
@@ -649,8 +701,13 @@ impl CacheConfigs {
         if disk.is_some() {
             self.disk = disk;
         }
-        if gcs.is_some() {
-            self.gcs = gcs;
+        if let Some(mut gcs) = gcs {
+            // A GCS cache set in the environment replaces the one of the config
+            // file, but keeps its fallback unless it has its own.
+            if gcs.fallback.is_none() {
+                gcs.fallback = self.gcs.take().and_then(|file_gcs| file_gcs.fallback);
+            }
+            self.gcs = Some(gcs);
         }
         if gha.is_some() {
             self.gha = gha;
@@ -769,9 +826,9 @@ impl Default for DistAuth {
 #[serde(deny_unknown_fields)]
 pub struct DistConfig {
     pub auth: DistAuth,
-    #[cfg(any(feature = "dist-client", feature = "dist-server"))]
+    #[cfg(any_dist)]
     pub scheduler_url: Option<HTTPUrl>,
-    #[cfg(not(any(feature = "dist-client", feature = "dist-server")))]
+    #[cfg(not(any_dist))]
     pub scheduler_url: Option<String>,
     pub cache_dir: PathBuf,
     pub toolchains: Vec<DistToolchainConfig>,
@@ -838,10 +895,13 @@ pub fn try_read_config_file<T: DeserializeOwned>(path: &Path) -> Result<Option<T
     Ok(Some(res))
 }
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct EnvConfig {
     cache: CacheConfigs,
+    /// SCCACHE_GCS_FALLBACK_*, for the GCS cache of the merged config.
+    gcs_fallback: Option<GCSFallbackConfig>,
     basedirs: Option<Vec<String>>,
+    dist_cache_dir: Option<PathBuf>,
     client_side_mode: Option<bool>,
 }
 
@@ -896,6 +956,26 @@ fn bool_from_env_var(env_var_name: &str) -> Result<Option<bool>> {
 
 fn skip_cache_check_from_env() -> Result<bool> {
     Ok(bool_from_env_var("SCCACHE_SKIP_CACHE_CHECK")?.unwrap_or(false))
+}
+
+/// Read the bucket, key prefix and credentials of a GCS cache from the
+/// `<prefix>_*` environment variables, such as `SCCACHE_GCS_BUCKET` for the
+/// `SCCACHE_GCS` prefix. `rw_mode` is left READ_ONLY.
+fn gcs_config_from_env(prefix: &str) -> Result<Option<GCSCacheConfig>> {
+    let var = |name: &str| string_from_env_var(&format!("{prefix}_{name}"));
+    if (var("CREDENTIALS_URL").is_some() || var("KEY_PATH").is_some()) && var("BUCKET").is_none() {
+        bail!("If setting GCS credentials, {prefix}_BUCKET and an auth mechanism need to be set.");
+    }
+
+    Ok(var("BUCKET").map(|bucket| GCSCacheConfig {
+        bucket,
+        key_prefix: key_prefix_from_env_var(&format!("{prefix}_KEY_PREFIX")),
+        cred_path: var("KEY_PATH"),
+        service_account: var("SERVICE_ACCOUNT"),
+        rw_mode: CacheModeConfig::ReadOnly,
+        credential_url: var("CREDENTIALS_URL"),
+        fallback: None,
+    }))
 }
 
 fn config_from_env() -> Result<EnvConfig> {
@@ -959,6 +1039,9 @@ fn config_from_env() -> Result<EnvConfig> {
                 .transpose()?
                 .unwrap_or(DEFAULT_REDIS_CACHE_TTL);
 
+            let io_timeout_secs =
+                number_from_env_var("SCCACHE_REDIS_IO_TIMEOUT_SECS").transpose()?;
+
             let key_prefix = key_prefix_from_env_var("SCCACHE_REDIS_KEY_PREFIX");
 
             let rw_mode = cache_mode_from_env_var("SCCACHE_REDIS_RW_MODE")
@@ -972,6 +1055,7 @@ fn config_from_env() -> Result<EnvConfig> {
                 password,
                 db,
                 ttl,
+                io_timeout_secs,
                 key_prefix,
                 rw_mode,
             })
@@ -1021,43 +1105,26 @@ fn config_from_env() -> Result<EnvConfig> {
     }
 
     // ======= GCP/GCS =======
-    if (string_from_env_var("SCCACHE_GCS_CREDENTIALS_URL").is_some()
-        || string_from_env_var("SCCACHE_GCS_OAUTH_URL").is_some()
-        || string_from_env_var("SCCACHE_GCS_KEY_PATH").is_some())
-        && string_from_env_var("SCCACHE_GCS_BUCKET").is_none()
-    {
+    let oauth_url = string_from_env_var("SCCACHE_GCS_OAUTH_URL").is_some();
+    if oauth_url && string_from_env_var("SCCACHE_GCS_BUCKET").is_none() {
         bail!(
             "If setting GCS credentials, SCCACHE_GCS_BUCKET and an auth mechanism need to be set."
         );
     }
-
-    let gcs = string_from_env_var("SCCACHE_GCS_BUCKET").map(|bucket| {
-        let key_prefix = key_prefix_from_env_var("SCCACHE_GCS_KEY_PREFIX");
-
-        if string_from_env_var("SCCACHE_GCS_OAUTH_URL").is_some() {
+    let gcs = gcs_config_from_env("SCCACHE_GCS")?.map(|gcs| {
+        if oauth_url {
             eprintln!("SCCACHE_GCS_OAUTH_URL has been deprecated");
             eprintln!("if you intend to use vm metadata for auth, please set correct service account instead");
         }
-
-        let credential_url = string_from_env_var("SCCACHE_GCS_CREDENTIALS_URL");
-
-        let cred_path = string_from_env_var("SCCACHE_GCS_KEY_PATH");
-        let service_account = string_from_env_var("SCCACHE_GCS_SERVICE_ACCOUNT");
-
         let rw_mode = cache_mode_from_env_var("SCCACHE_GCS_RW_MODE").unwrap_or_else(|| {
             warn!("No valid SCCACHE_GCS_RW_MODE value was found -- defaulting to READ_ONLY.");
             CacheModeConfig::ReadOnly
         });
-
-        GCSCacheConfig {
-            bucket,
-            key_prefix,
-            cred_path,
-            service_account,
-            rw_mode,
-            credential_url,
-        }
+        GCSCacheConfig { rw_mode, ..gcs }
     });
+    // Attached to the GCS cache once the config file is merged, since that cache
+    // can come from either.
+    let gcs_fallback = gcs_config_from_env("SCCACHE_GCS_FALLBACK")?.map(GCSFallbackConfig::from);
 
     // ======= GHA =======
     let gha_rw_mode: CacheModeConfig =
@@ -1207,7 +1274,11 @@ fn config_from_env() -> Result<EnvConfig> {
 
     // ======= Local =======
     let disk_dir = env::var_os("SCCACHE_DIR").map(PathBuf::from);
-    let disk_sz = string_from_env_var("SCCACHE_CACHE_SIZE").and_then(|v| parse_size(&v));
+    let disk_sz = string_from_env_var("SCCACHE_CACHE_SIZE")
+        .map(|v| {
+            parse_size(&v).ok_or_else(|| anyhow!("SCCACHE_CACHE_SIZE value is invalid: {v:?}"))
+        })
+        .transpose()?;
 
     let mut preprocessor_mode_config = PreprocessorCacheModeConfig::activated();
     let preprocessor_mode_overridden = if let Some(value) = bool_from_env_var("SCCACHE_DIRECT")? {
@@ -1268,28 +1339,90 @@ fn config_from_env() -> Result<EnvConfig> {
         multilevel,
     };
 
-    // ======= Base directory =======
-    // Support multiple paths separated by ';' on Windows and ':' on other platforms
-    // to match PATH behavior.
-    #[cfg(target_os = "windows")]
-    let split_symbol = ';';
-    #[cfg(not(target_os = "windows"))]
-    let split_symbol = ':';
-    let basedirs = env::var_os("SCCACHE_BASEDIRS").map(|s| {
-        s.to_string_lossy()
-            .split(split_symbol)
-            .filter(|s| !s.is_empty())
-            .map(|s| s.to_owned())
-            .collect()
-    });
+    let basedirs = env::var_os("SCCACHE_BASEDIRS").map(|s| split_basedirs(&s.to_string_lossy()));
 
+    let dist_cache_dir = env::var_os("SCCACHE_DIST_CLIENT_CACHE_DIR").map(PathBuf::from);
     let client_side_mode = bool_from_env_var("SCCACHE_CLIENT_SIDE")?;
 
     Ok(EnvConfig {
         cache,
+        gcs_fallback,
         basedirs,
+        dist_cache_dir,
         client_side_mode,
     })
+}
+
+/// Split a `SCCACHE_BASEDIRS` value on `;` on Windows and `:` elsewhere, like `PATH`.
+fn split_basedirs(value: &str) -> Vec<String> {
+    #[cfg(target_os = "windows")]
+    let split_symbol = ';';
+    #[cfg(not(target_os = "windows"))]
+    let split_symbol = ':';
+    value
+        .split(split_symbol)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_owned())
+        .collect()
+}
+
+/// Normalize basedirs into the form `strip_basedirs` matches against: absolute,
+/// without `.` and `..`, with a trailing `/`, and on Windows with forward slashes
+/// and lowercase.
+fn normalize_basedirs(raw: Vec<String>) -> Result<Vec<Vec<u8>>> {
+    let mut basedirs = Vec::with_capacity(raw.len());
+    for d in raw {
+        let p = Utf8TypedPathBuf::from(d);
+        if !p.is_absolute() {
+            bail!("Basedir path must be absolute: {:?}", p);
+        }
+        let mut bytes = p.normalize().to_string().into_bytes();
+        // Only match complete path components.
+        bytes.push(b'/');
+        #[cfg(target_os = "windows")]
+        let bytes = normalize_win_path(&bytes);
+        if !basedirs.contains(&bytes) {
+            basedirs.push(bytes);
+        }
+    }
+    Ok(basedirs)
+}
+
+fn basedirs_display(basedirs: &[Vec<u8>]) -> Vec<Cow<'_, str>> {
+    basedirs
+        .iter()
+        .map(|b| String::from_utf8_lossy(b))
+        .collect()
+}
+
+/// The basedirs for one compile: `SCCACHE_BASEDIRS` from its environment when set,
+/// else the configured ones. An invalid value is ignored.
+pub fn compile_basedirs<'a>(
+    env_vars: &[(OsString, OsString)],
+    configured: &'a [Vec<u8>],
+) -> Cow<'a, [Vec<u8>]> {
+    const VAR: &str = "SCCACHE_BASEDIRS";
+    let Some((_, value)) = env_vars.iter().find(|(k, _)| env_var_name_matches(k, VAR)) else {
+        return Cow::Borrowed(configured);
+    };
+    let Some(value) = value.to_str() else {
+        warn!("Ignoring {VAR}: not valid UTF-8: {value:?}");
+        return Cow::Borrowed(configured);
+    };
+    match normalize_basedirs(split_basedirs(value)) {
+        Ok(basedirs) if basedirs == configured => Cow::Borrowed(configured),
+        Ok(basedirs) => {
+            debug!(
+                "Using basedirs from the compile environment: {:?}",
+                basedirs_display(&basedirs)
+            );
+            Cow::Owned(basedirs)
+        }
+        Err(e) => {
+            warn!("Ignoring {VAR}={value:?}: {e}");
+            Cow::Borrowed(configured)
+        }
+    }
 }
 
 // The directories crate changed the location of `config_dir` on macos in version 3,
@@ -1349,7 +1482,7 @@ impl Config {
 
         let FileConfig {
             cache,
-            dist,
+            mut dist,
             server_startup_timeout_ms,
             basedirs: file_basedirs,
             client_side_mode: file_client_side_mode,
@@ -1361,10 +1494,25 @@ impl Config {
 
         let EnvConfig {
             cache,
+            gcs_fallback: env_gcs_fallback,
             basedirs: env_basedirs,
+            dist_cache_dir: env_dist_cache_dir,
             client_side_mode: env_client_side_mode,
         } = env_conf;
         conf_caches.merge(cache);
+
+        if let Some(fallback) = env_gcs_fallback {
+            let Some(gcs) = conf_caches.gcs.as_mut() else {
+                bail!(
+                    "SCCACHE_GCS_FALLBACK_BUCKET requires a GCS cache: set SCCACHE_GCS_BUCKET or [cache.gcs]."
+                );
+            };
+            gcs.fallback = Some(fallback);
+        }
+
+        if let Some(cache_dir) = env_dist_cache_dir {
+            dist.cache_dir = cache_dir;
+        }
 
         // Environment variable takes precedence over file config if it is set
         let basedirs_raw = if let Some(basedirs) = env_basedirs {
@@ -1373,47 +1521,12 @@ impl Config {
             file_basedirs
         };
 
-        // Validate that all basedirs are absolute paths
-        // basedirs_raw is Vec<PathBuf>
-        let mut basedirs = Vec::with_capacity(basedirs_raw.len());
-        for d in basedirs_raw {
-            let p = Utf8TypedPathBuf::from(d);
-            if !p.is_absolute() {
-                bail!("Basedir path must be absolute: {:?}", p);
-            }
-            // Normalize basedir:
-            // remove double separators, cur_dirs, parent_dirs, trailing slashes
-            let p_norm = p.normalize();
-            let mut bytes = p_norm.to_string().into_bytes();
-
-            // Always add a trailing `/` to basedirs to ensure we only match complete path
-            // components
-            bytes.push(b'/');
-
-            // normalize windows paths: use slashes and lowercase
-            let normalized = {
-                #[cfg(target_os = "windows")]
-                {
-                    normalize_win_path(&bytes)
-                }
-
-                #[cfg(not(target_os = "windows"))]
-                {
-                    bytes
-                }
-            };
-            // push only if not already present
-            if !basedirs.contains(&normalized) {
-                basedirs.push(normalized);
-            }
-        }
-
+        let basedirs = normalize_basedirs(basedirs_raw)?;
         if !basedirs.is_empty() && log::log_enabled!(log::Level::Debug) {
-            let basedirs_str: Vec<String> = basedirs
-                .iter()
-                .map(|b| String::from_utf8_lossy(b).into_owned())
-                .collect();
-            debug!("Using basedirs for path normalization: {:?}", basedirs_str);
+            debug!(
+                "Using basedirs for path normalization: {:?}",
+                basedirs_display(&basedirs)
+            );
         }
 
         let client_side_mode = env_client_side_mode.unwrap_or(file_client_side_mode)
@@ -1680,24 +1793,41 @@ fn test_parse_size() {
     assert_eq!(Some(10 * 1024 * 1024), parse_size("10M"));
     assert_eq!(Some(TEN_GIGS), parse_size("10G"));
     assert_eq!(Some(1024 * TEN_GIGS), parse_size("10T"));
+    assert_eq!(Some(u64::MAX), parse_size("18446744073709551615"));
+    assert_eq!(None, parse_size("18446744073709551615K"));
+    assert_eq!(None, parse_size("16777216T"));
+}
+
+#[test]
+#[serial(config_from_env)]
+fn test_env_cache_size() {
+    let config = temp_env::with_var("SCCACHE_CACHE_SIZE", Some("2G"), || {
+        config_from_env().unwrap()
+    });
+    assert_eq!(
+        config.cache.disk.expect("SCCACHE_CACHE_SIZE is set").size,
+        2 * 1024 * 1024 * 1024
+    );
+}
+
+#[test]
+#[serial(config_from_env)]
+fn test_env_cache_size_invalid() {
+    for value in ["20GB", "1.5G", "10 G", "G", "16777216T"] {
+        let error = temp_env::with_var("SCCACHE_CACHE_SIZE", Some(value), config_from_env)
+            .expect_err(value);
+        assert_eq!(
+            format!("SCCACHE_CACHE_SIZE value is invalid: {value:?}"),
+            error.to_string()
+        );
+    }
 }
 
 #[test]
 fn test_string_from_env_var() {
     let var_name = "TEST_SCCACHE_VAR";
     for value in [None, Some(""), Some("foo")] {
-        match value {
-            None => unsafe {
-                std::env::remove_var(var_name);
-            },
-            Some(value) => unsafe {
-                std::env::set_var(var_name, value);
-            },
-        }
-        let result = string_from_env_var(var_name);
-        unsafe {
-            std::env::remove_var(var_name);
-        }
+        let result = temp_env::with_var(var_name, value, || string_from_env_var(var_name));
 
         let expected = match value {
             None | Some("") => None,
@@ -1713,10 +1843,7 @@ fn test_string_from_env_var() {
 fn test_skip_cache_check_from_env() {
     const ENV_VAR: &str = "SCCACHE_SKIP_CACHE_CHECK";
 
-    unsafe {
-        std::env::remove_var(ENV_VAR);
-    }
-    assert!(!skip_cache_check_from_env().unwrap());
+    assert!(!temp_env::with_var_unset(ENV_VAR, skip_cache_check_from_env).unwrap());
 
     for (value, expected) in [
         ("true", true),
@@ -1726,22 +1853,78 @@ fn test_skip_cache_check_from_env() {
         ("off", false),
         ("0", false),
     ] {
-        unsafe {
-            std::env::set_var(ENV_VAR, value);
-        }
-        assert_eq!(skip_cache_check_from_env().unwrap(), expected);
+        assert_eq!(
+            temp_env::with_var(ENV_VAR, Some(value), skip_cache_check_from_env).unwrap(),
+            expected
+        );
     }
 
-    unsafe {
-        std::env::set_var(ENV_VAR, "invalid");
-    }
     assert_eq!(
-        skip_cache_check_from_env().unwrap_err().to_string(),
+        temp_env::with_var(ENV_VAR, Some("invalid"), skip_cache_check_from_env)
+            .unwrap_err()
+            .to_string(),
         "SCCACHE_SKIP_CACHE_CHECK must be 'true', 'on', '1', 'false', 'off' or '0'."
     );
+}
 
-    unsafe {
-        std::env::remove_var(ENV_VAR);
+#[test]
+fn test_redis_io_timeout_from_file() {
+    for (setting, expected) in [
+        ("", None),
+        ("io_timeout_secs = 1", Some(1)),
+        ("io_timeout_secs = 37", Some(37)),
+    ] {
+        let config: FileConfig = toml::from_str(&format!(
+            "[cache.redis]\nendpoint = \"redis://localhost:6379\"\n{setting}"
+        ))
+        .unwrap();
+        assert_eq!(
+            config.cache.redis.unwrap().io_timeout_secs,
+            expected.and_then(NonZeroU64::new)
+        );
+    }
+}
+
+#[test]
+fn test_redis_io_timeout_from_file_invalid() {
+    for value in ["0", "-1", "\"invalid\"", "\"1\"", "1.5"] {
+        let result = toml::from_str::<FileConfig>(&format!(
+            "[cache.redis]\nendpoint = \"redis://localhost:6379\"\nio_timeout_secs = {value}"
+        ));
+        assert!(result.is_err(), "accepted io_timeout_secs = {value}");
+    }
+}
+
+#[test]
+#[serial(config_from_env)]
+fn test_redis_io_timeout_from_env() {
+    fn parse_with_timeout(value: Option<&str>) -> Result<EnvConfig> {
+        temp_env::with_vars(
+            [
+                ("SCCACHE_REDIS_ENDPOINT", Some("redis://localhost:6379")),
+                ("SCCACHE_REDIS_IO_TIMEOUT_SECS", value),
+            ],
+            config_from_env,
+        )
+    }
+
+    for (value, expected) in [
+        (None, None),
+        (Some(""), None),
+        (Some("1"), Some(1)),
+        (Some("37"), Some(37)),
+        (Some("18446744073709551615"), Some(u64::MAX)),
+    ] {
+        let result = parse_with_timeout(value);
+        assert_eq!(
+            result.unwrap().cache.redis.unwrap().io_timeout_secs,
+            expected.and_then(NonZeroU64::new)
+        );
+    }
+
+    for value in ["0", "invalid", "-1", "18446744073709551616"] {
+        let result = parse_with_timeout(Some(value));
+        assert!(result.is_err(), "accepted Redis IO timeout {value:?}");
     }
 }
 
@@ -1774,8 +1957,7 @@ fn config_overrides() {
             }),
             ..Default::default()
         },
-        basedirs: None,
-        client_side_mode: None,
+        ..Default::default()
     };
 
     let file_conf = FileConfig {
@@ -1789,21 +1971,17 @@ fn config_overrides() {
             memcached: Some(MemcachedCacheConfig {
                 url: "memurl".to_owned(),
                 expiration: 24 * 3600,
-                key_prefix: String::new(),
                 ..Default::default()
             }),
             redis: Some(RedisCacheConfig {
                 url: Some("myredisurl".to_owned()),
                 ttl: 25 * 3600,
-                key_prefix: String::new(),
+                io_timeout_secs: NonZeroU64::new(9),
                 ..Default::default()
             }),
             ..Default::default()
         },
-        dist: Default::default(),
-        server_startup_timeout_ms: None,
-        basedirs: vec![],
-        client_side_mode: false,
+        ..Default::default()
     };
 
     assert_eq!(
@@ -1836,7 +2014,6 @@ fn config_overrides() {
                 memcached: Some(MemcachedCacheConfig {
                     url: "memurl".to_owned(),
                     expiration: 24 * 3600,
-                    key_prefix: String::new(),
                     ..Default::default()
                 }),
                 redis: Some(RedisCacheConfig {
@@ -1856,11 +2033,7 @@ fn config_overrides() {
                 preprocessor_cache_mode: Default::default(),
                 rw_mode: CacheModeConfig::ReadWrite,
             },
-            dist: Default::default(),
-            server_startup_timeout: None,
-            skip_cache_check: false,
-            basedirs: vec![],
-            client_side_mode: false,
+            ..Default::default()
         }
     );
 }
@@ -1870,35 +2043,24 @@ fn config_overrides() {
 fn config_basedirs_overrides() {
     // Test that env variable takes precedence over file config
     let env_conf = EnvConfig {
-        cache: Default::default(),
         basedirs: vec!["C:/env/basedir".to_string()].into(),
-        client_side_mode: None,
+        ..Default::default()
     };
 
     let file_conf = FileConfig {
-        cache: Default::default(),
-        dist: Default::default(),
-        server_startup_timeout_ms: None,
         basedirs: vec!["C:/file/basedir".to_string()],
-        client_side_mode: false,
+        ..Default::default()
     };
 
     let config = Config::from_env_and_file_configs(env_conf, file_conf).unwrap();
     assert_eq!(config.basedirs, vec![b"c:/env/basedir/".to_vec()]);
 
     // Test that file config is used when env is None
-    let env_conf = EnvConfig {
-        cache: Default::default(),
-        basedirs: None,
-        client_side_mode: None,
-    };
+    let env_conf = EnvConfig::default();
 
     let file_conf = FileConfig {
-        cache: Default::default(),
-        dist: Default::default(),
-        server_startup_timeout_ms: None,
         basedirs: vec!["C:/file/basedir".to_string()],
-        client_side_mode: false,
+        ..Default::default()
     };
 
     let config = Config::from_env_and_file_configs(env_conf, file_conf).unwrap();
@@ -1906,17 +2068,13 @@ fn config_basedirs_overrides() {
 
     // Test that env config is used when env is set but empty
     let env_conf = EnvConfig {
-        cache: Default::default(),
         basedirs: vec![].into(),
-        client_side_mode: None,
+        ..Default::default()
     };
 
     let file_conf = FileConfig {
-        cache: Default::default(),
-        dist: Default::default(),
-        server_startup_timeout_ms: None,
         basedirs: vec!["C:/file/basedir".to_string()],
-        client_side_mode: false,
+        ..Default::default()
     };
 
     let config = Config::from_env_and_file_configs(env_conf, file_conf).unwrap();
@@ -1924,18 +2082,11 @@ fn config_basedirs_overrides() {
 
     // Test that both empty results in empty
     let env_conf = EnvConfig {
-        cache: Default::default(),
         basedirs: vec![].into(),
-        client_side_mode: None,
+        ..Default::default()
     };
 
-    let file_conf = FileConfig {
-        cache: Default::default(),
-        dist: Default::default(),
-        server_startup_timeout_ms: None,
-        basedirs: vec![],
-        client_side_mode: false,
-    };
+    let file_conf = FileConfig::default();
 
     let config = Config::from_env_and_file_configs(env_conf, file_conf).unwrap();
     assert!(config.basedirs.is_empty());
@@ -1946,35 +2097,24 @@ fn config_basedirs_overrides() {
 fn config_basedirs_overrides() {
     // Test that env variable takes precedence over file config
     let env_conf = EnvConfig {
-        cache: Default::default(),
         basedirs: vec!["/env/basedir".to_string()].into(),
-        client_side_mode: None,
+        ..Default::default()
     };
 
     let file_conf = FileConfig {
-        cache: Default::default(),
-        dist: Default::default(),
-        server_startup_timeout_ms: None,
         basedirs: vec!["/file/basedir".to_string()],
-        client_side_mode: false,
+        ..Default::default()
     };
 
     let config = Config::from_env_and_file_configs(env_conf, file_conf).unwrap();
     assert_eq!(config.basedirs, vec![b"/env/basedir/".to_vec()]);
 
     // Test that file config is used when env is None
-    let env_conf = EnvConfig {
-        cache: Default::default(),
-        basedirs: None,
-        client_side_mode: None,
-    };
+    let env_conf = EnvConfig::default();
 
     let file_conf = FileConfig {
-        cache: Default::default(),
-        dist: Default::default(),
-        server_startup_timeout_ms: None,
         basedirs: vec!["/file/basedir".to_string()],
-        client_side_mode: false,
+        ..Default::default()
     };
 
     let config = Config::from_env_and_file_configs(env_conf, file_conf).unwrap();
@@ -1982,17 +2122,13 @@ fn config_basedirs_overrides() {
 
     // Test that env config is used when env is set but empty
     let env_conf = EnvConfig {
-        cache: Default::default(),
         basedirs: vec![].into(),
-        client_side_mode: None,
+        ..Default::default()
     };
 
     let file_conf = FileConfig {
-        cache: Default::default(),
-        dist: Default::default(),
-        server_startup_timeout_ms: None,
         basedirs: vec!["/file/basedir".to_string()],
-        client_side_mode: false,
+        ..Default::default()
     };
 
     let config = Config::from_env_and_file_configs(env_conf, file_conf).unwrap();
@@ -2000,34 +2136,17 @@ fn config_basedirs_overrides() {
 
     // Test that both empty results in empty
     let env_conf = EnvConfig {
-        cache: Default::default(),
         basedirs: vec![].into(),
-        client_side_mode: None,
+        ..Default::default()
     };
 
-    let file_conf = FileConfig {
-        cache: Default::default(),
-        dist: Default::default(),
-        server_startup_timeout_ms: None,
-        basedirs: vec![],
-        client_side_mode: false,
-    };
+    let file_conf = FileConfig::default();
 
     let config = Config::from_env_and_file_configs(env_conf, file_conf).unwrap();
     assert!(config.basedirs.is_empty());
-    let env_conf = EnvConfig {
-        cache: Default::default(),
-        basedirs: None,
-        client_side_mode: None,
-    };
+    let env_conf = EnvConfig::default();
 
-    let file_conf = FileConfig {
-        cache: Default::default(),
-        dist: Default::default(),
-        server_startup_timeout_ms: None,
-        basedirs: vec![],
-        client_side_mode: false,
-    };
+    let file_conf = FileConfig::default();
 
     let config = Config::from_env_and_file_configs(env_conf, file_conf).unwrap();
     assert!(config.basedirs.is_empty());
@@ -2121,34 +2240,76 @@ fn test_cache_mode_from_env_var() {
     let var_name = "SCCACHE_ANY_CACHE_MODE_ENV_VAR";
 
     for info in env_check_infos {
-        unsafe {
-            if let Some(env_var_value) = &info.env_var_value {
-                std::env::set_var(var_name, env_var_value);
-            } else {
-                std::env::remove_var(var_name);
-            }
-        }
-        let cache_mode = cache_mode_from_env_var(var_name);
-
-        unsafe {
-            std::env::remove_var(var_name);
-        }
+        let cache_mode = temp_env::with_var(var_name, info.env_var_value.as_deref(), || {
+            cache_mode_from_env_var(var_name)
+        });
 
         assert_eq!(cache_mode, info.expected_cache_mode);
     }
 }
 
 #[test]
+fn test_compile_basedirs() {
+    #[cfg(not(target_os = "windows"))]
+    let (value, expected, relative) = (
+        "/env/a:/env/./b/:/env/a",
+        vec![b"/env/a/".to_vec(), b"/env/b/".to_vec()],
+        "/env/a:relative",
+    );
+    #[cfg(target_os = "windows")]
+    let (value, expected, relative) = (
+        "C:\\Env\\A;c:/env/./b/;c:/env/a",
+        vec![b"c:/env/a/".to_vec(), b"c:/env/b/".to_vec()],
+        "c:/env/a;relative",
+    );
+    let configured = normalize_basedirs(split_basedirs(if cfg!(windows) {
+        "c:/conf"
+    } else {
+        "/conf"
+    }))
+    .unwrap();
+    let env = |k: &str, v: &str| vec![(OsString::from(k), OsString::from(v))];
+
+    assert_eq!(compile_basedirs(&[], &configured), configured.as_slice());
+    assert_eq!(
+        compile_basedirs(&env("SCCACHE_BASEDIRS", value), &configured),
+        expected.as_slice()
+    );
+    assert!(compile_basedirs(&env("SCCACHE_BASEDIRS", ""), &configured).is_empty());
+    assert_eq!(
+        compile_basedirs(&env("SCCACHE_BASEDIRS", relative), &configured),
+        configured.as_slice()
+    );
+
+    let lowercase = compile_basedirs(&env("sccache_basedirs", value), &configured);
+    #[cfg(windows)]
+    assert_eq!(lowercase, expected.as_slice());
+    #[cfg(not(windows))]
+    assert_eq!(lowercase, configured.as_slice());
+
+    #[cfg(unix)]
+    let invalid = {
+        use std::os::unix::ffi::OsStringExt;
+        OsString::from_vec(vec![0xff])
+    };
+    #[cfg(windows)]
+    let invalid = {
+        use std::os::windows::ffi::OsStringExt;
+        OsString::from_wide(&[0xd800])
+    };
+    assert_eq!(
+        compile_basedirs(&[("SCCACHE_BASEDIRS".into(), invalid)], &configured),
+        configured.as_slice()
+    );
+}
+
+#[test]
 #[serial(config_from_env)]
 #[cfg(not(target_os = "windows"))]
 fn test_env_basedirs_single() {
-    unsafe {
-        std::env::set_var("SCCACHE_BASEDIRS", "/home/user/project");
-    }
-    let config = config_from_env().unwrap();
-    unsafe {
-        std::env::remove_var("SCCACHE_BASEDIRS");
-    }
+    let config = temp_env::with_var("SCCACHE_BASEDIRS", Some("/home/user/project"), || {
+        config_from_env().unwrap()
+    });
 
     assert_eq!(
         config.basedirs.expect("SCCACHE_BASEDIRS is set"),
@@ -2160,13 +2321,9 @@ fn test_env_basedirs_single() {
 #[serial(config_from_env)]
 #[cfg(target_os = "windows")]
 fn test_env_basedirs_single() {
-    unsafe {
-        std::env::set_var("SCCACHE_BASEDIRS", "C:/home/user/project");
-    }
-    let config = config_from_env().unwrap();
-    unsafe {
-        std::env::remove_var("SCCACHE_BASEDIRS");
-    }
+    let config = temp_env::with_var("SCCACHE_BASEDIRS", Some("C:/home/user/project"), || {
+        config_from_env().unwrap()
+    });
 
     assert_eq!(
         config.basedirs.expect("SCCACHE_BASEDIRS is set"),
@@ -2178,16 +2335,11 @@ fn test_env_basedirs_single() {
 #[serial(config_from_env)]
 #[cfg(not(target_os = "windows"))]
 fn test_env_basedirs_multiple() {
-    unsafe {
-        std::env::set_var(
-            "SCCACHE_BASEDIRS",
-            "/home/user/project:/home/user/workspace",
-        );
-    }
-    let config = config_from_env().unwrap();
-    unsafe {
-        std::env::remove_var("SCCACHE_BASEDIRS");
-    }
+    let config = temp_env::with_var(
+        "SCCACHE_BASEDIRS",
+        Some("/home/user/project:/home/user/workspace"),
+        || config_from_env().unwrap(),
+    );
 
     assert_eq!(
         config.basedirs.expect("SCCACHE_BASEDIRS is set"),
@@ -2202,16 +2354,11 @@ fn test_env_basedirs_multiple() {
 #[serial(config_from_env)]
 #[cfg(target_os = "windows")]
 fn test_env_basedirs_multiple() {
-    unsafe {
-        std::env::set_var(
-            "SCCACHE_BASEDIRS",
-            "C:/home/user/project;C:/home/user/workspace",
-        );
-    }
-    let config = config_from_env().unwrap();
-    unsafe {
-        std::env::remove_var("SCCACHE_BASEDIRS");
-    }
+    let config = temp_env::with_var(
+        "SCCACHE_BASEDIRS",
+        Some("C:/home/user/project;C:/home/user/workspace"),
+        || config_from_env().unwrap(),
+    );
 
     assert_eq!(
         config.basedirs.expect("SCCACHE_BASEDIRS is set"),
@@ -2227,16 +2374,11 @@ fn test_env_basedirs_multiple() {
 #[cfg(not(target_os = "windows"))]
 fn test_env_basedirs_with_spaces() {
     // Test that spaces around paths are not trimmed
-    unsafe {
-        std::env::set_var(
-            "SCCACHE_BASEDIRS",
-            " /home/user/project : /home/user/workspace ",
-        );
-    }
-    let env_conf = config_from_env().unwrap();
-    unsafe {
-        std::env::remove_var("SCCACHE_BASEDIRS");
-    }
+    let env_conf = temp_env::with_var(
+        "SCCACHE_BASEDIRS",
+        Some(" /home/user/project : /home/user/workspace "),
+        || config_from_env().unwrap(),
+    );
 
     assert_eq!(
         env_conf.basedirs.clone().expect("SCCACHE_BASEDIRS is set"),
@@ -2246,13 +2388,7 @@ fn test_env_basedirs_with_spaces() {
         ]
     );
     // The lead to trailing spaces are preserved and server fails to start
-    let file_conf = FileConfig {
-        cache: Default::default(),
-        dist: Default::default(),
-        server_startup_timeout_ms: None,
-        basedirs: vec![],
-        client_side_mode: false,
-    };
+    let file_conf = FileConfig::default();
     Config::from_env_and_file_configs(env_conf, file_conf)
         .expect_err("Should fail due to non-absolute path");
 }
@@ -2262,16 +2398,11 @@ fn test_env_basedirs_with_spaces() {
 #[cfg(target_os = "windows")]
 fn test_env_basedirs_with_spaces() {
     // Test that spaces around paths are not trimmed
-    unsafe {
-        std::env::set_var(
-            "SCCACHE_BASEDIRS",
-            " C:/home/user/project ; C:/home/user/workspace ",
-        );
-    }
-    let env_conf = config_from_env().unwrap();
-    unsafe {
-        std::env::remove_var("SCCACHE_BASEDIRS");
-    }
+    let env_conf = temp_env::with_var(
+        "SCCACHE_BASEDIRS",
+        Some(" C:/home/user/project ; C:/home/user/workspace "),
+        || config_from_env().unwrap(),
+    );
 
     assert_eq!(
         env_conf.basedirs.clone().expect("SCCACHE_BASEDIRS is set"),
@@ -2281,13 +2412,7 @@ fn test_env_basedirs_with_spaces() {
         ]
     );
     // The lead to trailing spaces are preserved and server fails to start
-    let file_conf = FileConfig {
-        cache: Default::default(),
-        dist: Default::default(),
-        server_startup_timeout_ms: None,
-        basedirs: vec![],
-        client_side_mode: false,
-    };
+    let file_conf = FileConfig::default();
     Config::from_env_and_file_configs(env_conf, file_conf)
         .expect_err("Should fail due to non-absolute path");
 }
@@ -2297,16 +2422,11 @@ fn test_env_basedirs_with_spaces() {
 #[cfg(not(target_os = "windows"))]
 fn test_env_basedirs_empty_entries() {
     // Test that empty entries are filtered out
-    unsafe {
-        std::env::set_var(
-            "SCCACHE_BASEDIRS",
-            "/home/user/project::/home/user/workspace",
-        );
-    }
-    let config = config_from_env().unwrap();
-    unsafe {
-        std::env::remove_var("SCCACHE_BASEDIRS");
-    }
+    let config = temp_env::with_var(
+        "SCCACHE_BASEDIRS",
+        Some("/home/user/project::/home/user/workspace"),
+        || config_from_env().unwrap(),
+    );
 
     assert_eq!(
         config.basedirs.expect("SCCACHE_BASEDIRS is set"),
@@ -2322,16 +2442,11 @@ fn test_env_basedirs_empty_entries() {
 #[cfg(target_os = "windows")]
 fn test_env_basedirs_empty_entries() {
     // Test that empty entries are filtered out
-    unsafe {
-        std::env::set_var(
-            "SCCACHE_BASEDIRS",
-            "c:/home/user/project;;c:/home/user/workspace",
-        );
-    }
-    let config = config_from_env().unwrap();
-    unsafe {
-        std::env::remove_var("SCCACHE_BASEDIRS");
-    }
+    let config = temp_env::with_var(
+        "SCCACHE_BASEDIRS",
+        Some("c:/home/user/project;;c:/home/user/workspace"),
+        || config_from_env().unwrap(),
+    );
 
     assert_eq!(
         config.basedirs.expect("SCCACHE_BASEDIRS is set"),
@@ -2345,10 +2460,7 @@ fn test_env_basedirs_empty_entries() {
 #[test]
 #[serial(config_from_env)]
 fn test_env_basedirs_not_set() {
-    unsafe {
-        std::env::remove_var("SCCACHE_BASEDIRS");
-    }
-    let config = config_from_env().unwrap();
+    let config = temp_env::with_var_unset("SCCACHE_BASEDIRS", config_from_env).unwrap();
     assert!(config.basedirs.is_none());
 }
 
@@ -2356,21 +2468,15 @@ fn test_env_basedirs_not_set() {
 #[serial(config_from_env)]
 #[cfg(feature = "s3")]
 fn test_s3_no_credentials_conflict() {
-    unsafe {
-        env::set_var("SCCACHE_S3_NO_CREDENTIALS", "true");
-        env::set_var("SCCACHE_BUCKET", "my-bucket");
-        env::set_var("AWS_ACCESS_KEY_ID", "aws-access-key-id");
-        env::set_var("AWS_SECRET_ACCESS_KEY", "aws-secret-access-key");
-    }
-
-    let cfg = config_from_env();
-
-    unsafe {
-        env::remove_var("SCCACHE_S3_NO_CREDENTIALS");
-        env::remove_var("SCCACHE_BUCKET");
-        env::remove_var("AWS_ACCESS_KEY_ID");
-        env::remove_var("AWS_SECRET_ACCESS_KEY");
-    }
+    let cfg = temp_env::with_vars(
+        [
+            ("SCCACHE_S3_NO_CREDENTIALS", Some("true")),
+            ("SCCACHE_BUCKET", Some("my-bucket")),
+            ("AWS_ACCESS_KEY_ID", Some("aws-access-key-id")),
+            ("AWS_SECRET_ACCESS_KEY", Some("aws-secret-access-key")),
+        ],
+        config_from_env,
+    );
 
     let error = cfg.unwrap_err();
     assert_eq!(
@@ -2382,17 +2488,13 @@ fn test_s3_no_credentials_conflict() {
 #[test]
 #[serial(config_from_env)]
 fn test_s3_no_credentials_invalid() {
-    unsafe {
-        env::set_var("SCCACHE_S3_NO_CREDENTIALS", "yes");
-        env::set_var("SCCACHE_BUCKET", "my-bucket");
-    }
-
-    let cfg = config_from_env();
-
-    unsafe {
-        env::remove_var("SCCACHE_S3_NO_CREDENTIALS");
-        env::remove_var("SCCACHE_BUCKET");
-    }
+    let cfg = temp_env::with_vars(
+        [
+            ("SCCACHE_S3_NO_CREDENTIALS", Some("yes")),
+            ("SCCACHE_BUCKET", Some("my-bucket")),
+        ],
+        config_from_env,
+    );
 
     let error = cfg.unwrap_err();
     assert_eq!(
@@ -2404,17 +2506,13 @@ fn test_s3_no_credentials_invalid() {
 #[test]
 #[serial(config_from_env)]
 fn test_s3_no_credentials_valid_true() {
-    unsafe {
-        env::set_var("SCCACHE_S3_NO_CREDENTIALS", "true");
-        env::set_var("SCCACHE_BUCKET", "my-bucket");
-    }
-
-    let cfg = config_from_env();
-
-    unsafe {
-        env::remove_var("SCCACHE_S3_NO_CREDENTIALS");
-        env::remove_var("SCCACHE_BUCKET");
-    }
+    let cfg = temp_env::with_vars(
+        [
+            ("SCCACHE_S3_NO_CREDENTIALS", Some("true")),
+            ("SCCACHE_BUCKET", Some("my-bucket")),
+        ],
+        config_from_env,
+    );
 
     let env_cfg = cfg.unwrap();
     match env_cfg.cache.s3 {
@@ -2433,17 +2531,13 @@ fn test_s3_no_credentials_valid_true() {
 #[test]
 #[serial(config_from_env)]
 fn test_s3_no_credentials_valid_false() {
-    unsafe {
-        env::set_var("SCCACHE_S3_NO_CREDENTIALS", "false");
-        env::set_var("SCCACHE_BUCKET", "my-bucket");
-    }
-
-    let cfg = config_from_env();
-
-    unsafe {
-        env::remove_var("SCCACHE_S3_NO_CREDENTIALS");
-        env::remove_var("SCCACHE_BUCKET");
-    }
+    let cfg = temp_env::with_vars(
+        [
+            ("SCCACHE_S3_NO_CREDENTIALS", Some("false")),
+            ("SCCACHE_BUCKET", Some("my-bucket")),
+        ],
+        config_from_env,
+    );
 
     let env_cfg = cfg.unwrap();
     match env_cfg.cache.s3 {
@@ -2463,22 +2557,17 @@ fn test_s3_no_credentials_valid_false() {
 #[serial(config_from_env)]
 #[cfg(feature = "s3")]
 fn test_s3_sse_kms_from_env() {
-    unsafe {
-        env::set_var("SCCACHE_BUCKET", "my-bucket");
-        env::set_var("SCCACHE_S3_SERVER_SIDE_ENCRYPTION_AWS_KMS", "true");
-        env::set_var(
-            "SCCACHE_S3_SERVER_SIDE_ENCRYPTION_KMS_KEY_ID",
-            "arn:aws:kms:us-east-1:111:key/abc",
-        );
-    }
-
-    let cfg = config_from_env();
-
-    unsafe {
-        env::remove_var("SCCACHE_BUCKET");
-        env::remove_var("SCCACHE_S3_SERVER_SIDE_ENCRYPTION_AWS_KMS");
-        env::remove_var("SCCACHE_S3_SERVER_SIDE_ENCRYPTION_KMS_KEY_ID");
-    }
+    let cfg = temp_env::with_vars(
+        [
+            ("SCCACHE_BUCKET", Some("my-bucket")),
+            ("SCCACHE_S3_SERVER_SIDE_ENCRYPTION_AWS_KMS", Some("true")),
+            (
+                "SCCACHE_S3_SERVER_SIDE_ENCRYPTION_KMS_KEY_ID",
+                Some("arn:aws:kms:us-east-1:111:key/abc"),
+            ),
+        ],
+        config_from_env,
+    );
 
     let env_cfg = cfg.unwrap();
     match env_cfg.cache.s3 {
@@ -2501,17 +2590,16 @@ fn test_s3_sse_kms_from_env() {
 #[serial(config_from_env)]
 #[cfg(feature = "webdav")]
 fn test_webdav_disable_create_dir_from_env() {
-    unsafe {
-        env::set_var("SCCACHE_WEBDAV_ENDPOINT", "https://example.com/webdav");
-        env::set_var("SCCACHE_WEBDAV_DISABLE_CREATE_DIR", "true");
-    }
-
-    let cfg = config_from_env();
-
-    unsafe {
-        env::remove_var("SCCACHE_WEBDAV_ENDPOINT");
-        env::remove_var("SCCACHE_WEBDAV_DISABLE_CREATE_DIR");
-    }
+    let cfg = temp_env::with_vars(
+        [
+            (
+                "SCCACHE_WEBDAV_ENDPOINT",
+                Some("https://example.com/webdav"),
+            ),
+            ("SCCACHE_WEBDAV_DISABLE_CREATE_DIR", Some("true")),
+        ],
+        config_from_env,
+    );
 
     let env_cfg = cfg.unwrap();
     match env_cfg.cache.webdav {
@@ -2528,16 +2616,16 @@ fn test_webdav_disable_create_dir_from_env() {
 #[serial(config_from_env)]
 #[cfg(feature = "webdav")]
 fn test_webdav_disable_create_dir_defaults_to_false() {
-    unsafe {
-        env::set_var("SCCACHE_WEBDAV_ENDPOINT", "https://example.com/webdav");
-        env::remove_var("SCCACHE_WEBDAV_DISABLE_CREATE_DIR");
-    }
-
-    let cfg = config_from_env();
-
-    unsafe {
-        env::remove_var("SCCACHE_WEBDAV_ENDPOINT");
-    }
+    let cfg = temp_env::with_vars(
+        [
+            (
+                "SCCACHE_WEBDAV_ENDPOINT",
+                Some("https://example.com/webdav"),
+            ),
+            ("SCCACHE_WEBDAV_DISABLE_CREATE_DIR", None::<&str>),
+        ],
+        config_from_env,
+    );
 
     let env_cfg = cfg.unwrap();
     match env_cfg.cache.webdav {
@@ -2554,17 +2642,13 @@ fn test_webdav_disable_create_dir_defaults_to_false() {
 #[serial(config_from_env)]
 #[cfg(feature = "azure")]
 fn test_azure_entra_storage_account_enables() {
-    unsafe {
-        env::set_var("SCCACHE_AZURE_BLOB_CONTAINER", "my-container");
-        env::set_var("SCCACHE_AZURE_STORAGE_ACCOUNT", "mystorageacct");
-    }
-
-    let cfg = config_from_env();
-
-    unsafe {
-        env::remove_var("SCCACHE_AZURE_BLOB_CONTAINER");
-        env::remove_var("SCCACHE_AZURE_STORAGE_ACCOUNT");
-    }
+    let cfg = temp_env::with_vars(
+        [
+            ("SCCACHE_AZURE_BLOB_CONTAINER", Some("my-container")),
+            ("SCCACHE_AZURE_STORAGE_ACCOUNT", Some("mystorageacct")),
+        ],
+        config_from_env,
+    );
 
     let env_cfg = cfg.unwrap();
     match env_cfg.cache.azure {
@@ -2588,20 +2672,16 @@ fn test_azure_entra_storage_account_enables() {
 #[serial(config_from_env)]
 #[cfg(feature = "azure")]
 fn test_azure_entra_endpoint_enables() {
-    unsafe {
-        env::set_var("SCCACHE_AZURE_BLOB_CONTAINER", "my-container");
-        env::set_var(
-            "SCCACHE_AZURE_ENDPOINT",
-            "https://acct.blob.core.usgovcloudapi.net",
-        );
-    }
-
-    let cfg = config_from_env();
-
-    unsafe {
-        env::remove_var("SCCACHE_AZURE_BLOB_CONTAINER");
-        env::remove_var("SCCACHE_AZURE_ENDPOINT");
-    }
+    let cfg = temp_env::with_vars(
+        [
+            ("SCCACHE_AZURE_BLOB_CONTAINER", Some("my-container")),
+            (
+                "SCCACHE_AZURE_ENDPOINT",
+                Some("https://acct.blob.core.usgovcloudapi.net"),
+            ),
+        ],
+        config_from_env,
+    );
 
     let env_cfg = cfg.unwrap();
     match env_cfg.cache.azure {
@@ -2626,17 +2706,16 @@ fn test_azure_entra_endpoint_enables() {
 #[serial(config_from_env)]
 #[cfg(feature = "azure")]
 fn test_azure_connection_string_still_works() {
-    unsafe {
-        env::set_var("SCCACHE_AZURE_BLOB_CONTAINER", "my-container");
-        env::set_var("SCCACHE_AZURE_CONNECTION_STRING", "some-connection-string");
-    }
-
-    let cfg = config_from_env();
-
-    unsafe {
-        env::remove_var("SCCACHE_AZURE_BLOB_CONTAINER");
-        env::remove_var("SCCACHE_AZURE_CONNECTION_STRING");
-    }
+    let cfg = temp_env::with_vars(
+        [
+            ("SCCACHE_AZURE_BLOB_CONTAINER", Some("my-container")),
+            (
+                "SCCACHE_AZURE_CONNECTION_STRING",
+                Some("some-connection-string"),
+            ),
+        ],
+        config_from_env,
+    );
 
     let env_cfg = cfg.unwrap();
     match env_cfg.cache.azure {
@@ -2658,19 +2737,17 @@ fn test_azure_connection_string_still_works() {
 #[serial(config_from_env)]
 #[cfg(feature = "azure")]
 fn test_azure_conflicting_auth_sources() {
-    unsafe {
-        env::set_var("SCCACHE_AZURE_BLOB_CONTAINER", "my-container");
-        env::set_var("SCCACHE_AZURE_CONNECTION_STRING", "some-connection-string");
-        env::set_var("SCCACHE_AZURE_STORAGE_ACCOUNT", "mystorageacct");
-    }
-
-    let cfg = config_from_env();
-
-    unsafe {
-        env::remove_var("SCCACHE_AZURE_BLOB_CONTAINER");
-        env::remove_var("SCCACHE_AZURE_CONNECTION_STRING");
-        env::remove_var("SCCACHE_AZURE_STORAGE_ACCOUNT");
-    }
+    let cfg = temp_env::with_vars(
+        [
+            ("SCCACHE_AZURE_BLOB_CONTAINER", Some("my-container")),
+            (
+                "SCCACHE_AZURE_CONNECTION_STRING",
+                Some("some-connection-string"),
+            ),
+            ("SCCACHE_AZURE_STORAGE_ACCOUNT", Some("mystorageacct")),
+        ],
+        config_from_env,
+    );
 
     let error = cfg.unwrap_err();
     assert_eq!(
@@ -2685,22 +2762,20 @@ fn test_azure_conflicting_auth_sources() {
 fn test_azure_conflicting_connection_string_and_endpoint() {
     // The other operand of the mutual-exclusivity check: connection string paired
     // with an endpoint (rather than a storage account) must also be rejected.
-    unsafe {
-        env::set_var("SCCACHE_AZURE_BLOB_CONTAINER", "my-container");
-        env::set_var("SCCACHE_AZURE_CONNECTION_STRING", "some-connection-string");
-        env::set_var(
-            "SCCACHE_AZURE_ENDPOINT",
-            "https://acct.blob.core.windows.net",
-        );
-    }
-
-    let cfg = config_from_env();
-
-    unsafe {
-        env::remove_var("SCCACHE_AZURE_BLOB_CONTAINER");
-        env::remove_var("SCCACHE_AZURE_CONNECTION_STRING");
-        env::remove_var("SCCACHE_AZURE_ENDPOINT");
-    }
+    let cfg = temp_env::with_vars(
+        [
+            ("SCCACHE_AZURE_BLOB_CONTAINER", Some("my-container")),
+            (
+                "SCCACHE_AZURE_CONNECTION_STRING",
+                Some("some-connection-string"),
+            ),
+            (
+                "SCCACHE_AZURE_ENDPOINT",
+                Some("https://acct.blob.core.windows.net"),
+            ),
+        ],
+        config_from_env,
+    );
 
     let error = cfg.unwrap_err();
     assert_eq!(
@@ -2713,15 +2788,9 @@ fn test_azure_conflicting_connection_string_and_endpoint() {
 #[serial(config_from_env)]
 #[cfg(feature = "azure")]
 fn test_azure_no_auth_source_disables_backend() {
-    unsafe {
-        env::set_var("SCCACHE_AZURE_BLOB_CONTAINER", "my-container");
-    }
-
-    let cfg = config_from_env();
-
-    unsafe {
-        env::remove_var("SCCACHE_AZURE_BLOB_CONTAINER");
-    }
+    let cfg = temp_env::with_var("SCCACHE_AZURE_BLOB_CONTAINER", Some("my-container"), || {
+        config_from_env()
+    });
 
     // A container with no auth source disables Azure (backwards compatible)
     // rather than failing the whole config load.
@@ -2802,19 +2871,14 @@ key_prefix = "p"
 #[serial(config_from_env)]
 #[cfg(feature = "gcs")]
 fn test_gcs_service_account() {
-    unsafe {
-        env::set_var("SCCACHE_GCS_BUCKET", "my-bucket");
-        env::set_var("SCCACHE_GCS_SERVICE_ACCOUNT", "my@example.com");
-        env::set_var("SCCACHE_GCS_RW_MODE", "READ_WRITE");
-    }
-
-    let cfg = config_from_env();
-
-    unsafe {
-        env::remove_var("SCCACHE_GCS_BUCKET");
-        env::remove_var("SCCACHE_GCS_SERVICE_ACCOUNT");
-        env::remove_var("SCCACHE_GCS_RW_MODE");
-    }
+    let cfg = temp_env::with_vars(
+        [
+            ("SCCACHE_GCS_BUCKET", Some("my-bucket")),
+            ("SCCACHE_GCS_SERVICE_ACCOUNT", Some("my@example.com")),
+            ("SCCACHE_GCS_RW_MODE", Some("READ_WRITE")),
+        ],
+        config_from_env,
+    );
 
     let env_cfg = cfg.unwrap();
     match env_cfg.cache.gcs {
@@ -2830,6 +2894,167 @@ fn test_gcs_service_account() {
         }
         None => unreachable!(),
     }
+}
+
+#[test]
+#[serial(config_from_env)]
+#[cfg(feature = "gcs")]
+fn test_gcs_fallback_from_env() {
+    let env_conf = temp_env::with_vars(
+        [
+            ("SCCACHE_GCS_BUCKET", Some("local-bucket")),
+            ("SCCACHE_GCS_RW_MODE", Some("READ_WRITE")),
+            ("SCCACHE_GCS_FALLBACK_BUCKET", Some("other-bucket")),
+            ("SCCACHE_GCS_FALLBACK_KEY_PREFIX", Some("prefix")),
+            (
+                "SCCACHE_GCS_FALLBACK_CREDENTIALS_URL",
+                Some("http://example.com/creds"),
+            ),
+        ],
+        config_from_env,
+    )
+    .unwrap();
+    let config = Config::from_env_and_file_configs(env_conf, FileConfig::default()).unwrap();
+
+    let gcs = config.cache_configs.gcs.unwrap();
+    assert_eq!(gcs.bucket, "local-bucket");
+    assert_eq!(gcs.rw_mode, CacheModeConfig::ReadWrite);
+    assert_eq!(
+        gcs.fallback,
+        Some(GCSFallbackConfig {
+            bucket: "other-bucket".to_string(),
+            key_prefix: "prefix".to_string(),
+            cred_path: None,
+            service_account: None,
+            credential_url: Some("http://example.com/creds".to_string()),
+        })
+    );
+}
+
+#[test]
+#[serial(config_from_env)]
+#[cfg(feature = "gcs")]
+fn test_gcs_fallback_from_env_for_the_file_bucket() {
+    let env_conf = temp_env::with_vars(
+        [("SCCACHE_GCS_FALLBACK_BUCKET", Some("other-bucket"))],
+        config_from_env,
+    )
+    .unwrap();
+    let file_conf: FileConfig = toml::from_str(
+        r#"
+[cache.gcs]
+bucket = "file-bucket"
+key_prefix = ""
+"#,
+    )
+    .unwrap();
+    let config = Config::from_env_and_file_configs(env_conf, file_conf).unwrap();
+
+    let gcs = config.cache_configs.gcs.unwrap();
+    assert_eq!(gcs.bucket, "file-bucket");
+    assert_eq!(gcs.fallback.unwrap().bucket, "other-bucket");
+}
+
+#[test]
+#[serial(config_from_env)]
+#[cfg(feature = "gcs")]
+fn test_gcs_bucket_from_env_keeps_the_file_fallback() {
+    let env_conf = temp_env::with_vars(
+        [("SCCACHE_GCS_BUCKET", Some("env-bucket"))],
+        config_from_env,
+    )
+    .unwrap();
+    let file_conf: FileConfig = toml::from_str(
+        r#"
+[cache.gcs]
+bucket = "file-bucket"
+key_prefix = ""
+
+[cache.gcs.fallback]
+bucket = "other-bucket"
+key_prefix = ""
+"#,
+    )
+    .unwrap();
+    let config = Config::from_env_and_file_configs(env_conf, file_conf).unwrap();
+
+    let gcs = config.cache_configs.gcs.unwrap();
+    assert_eq!(gcs.bucket, "env-bucket");
+    assert_eq!(gcs.fallback.unwrap().bucket, "other-bucket");
+}
+
+#[test]
+#[cfg(feature = "gcs")]
+fn test_gcs_fallback_toml() {
+    let configs: CacheConfigs = toml::from_str(
+        r#"
+[gcs]
+rw_mode = "READ_WRITE"
+bucket = "local-bucket"
+key_prefix = ""
+
+[gcs.fallback]
+bucket = "other-bucket"
+key_prefix = "prefix"
+"#,
+    )
+    .unwrap();
+    let gcs = configs.gcs.unwrap();
+    assert_eq!(gcs.bucket, "local-bucket");
+    let fallback = gcs.fallback.unwrap();
+    assert_eq!(fallback.bucket, "other-bucket");
+    assert_eq!(fallback.key_prefix, "prefix");
+}
+
+#[test]
+#[cfg(feature = "gcs")]
+fn test_gcs_fallback_toml_rejects_rw_mode_and_nesting() {
+    for (table, field) in [
+        ("rw_mode = \"READ_WRITE\"", "rw_mode"),
+        (
+            "[gcs.fallback.fallback]\nbucket = \"third-bucket\"",
+            "fallback",
+        ),
+    ] {
+        let toml = format!(
+            "[gcs]\nbucket = \"local-bucket\"\nkey_prefix = \"\"\n\n[gcs.fallback]\nbucket = \"other-bucket\"\n{table}\n"
+        );
+        let err = toml::from_str::<CacheConfigs>(&toml)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains(&format!("unknown field `{field}`")), "{err}");
+    }
+}
+
+#[test]
+#[serial(config_from_env)]
+#[cfg(feature = "gcs")]
+fn test_gcs_fallback_requires_a_bucket() {
+    let without_fallback_bucket = temp_env::with_vars(
+        [
+            ("SCCACHE_GCS_BUCKET", Some("local-bucket")),
+            (
+                "SCCACHE_GCS_FALLBACK_CREDENTIALS_URL",
+                Some("http://example.com/creds"),
+            ),
+        ],
+        config_from_env,
+    );
+    assert_eq!(
+        without_fallback_bucket.unwrap_err().to_string(),
+        "If setting GCS credentials, SCCACHE_GCS_FALLBACK_BUCKET and an auth mechanism need to be set."
+    );
+
+    let env_conf = temp_env::with_vars(
+        [("SCCACHE_GCS_FALLBACK_BUCKET", Some("other-bucket"))],
+        config_from_env,
+    )
+    .unwrap();
+    let without_gcs_bucket = Config::from_env_and_file_configs(env_conf, FileConfig::default());
+    assert_eq!(
+        without_gcs_bucket.unwrap_err().to_string(),
+        "SCCACHE_GCS_FALLBACK_BUCKET requires a GCS cache: set SCCACHE_GCS_BUCKET or [cache.gcs]."
+    );
 }
 
 #[test]
@@ -2949,6 +3174,7 @@ key_prefix = "cosprefix"
                     rw_mode: CacheModeConfig::ReadOnly,
                     key_prefix: "prefix".into(),
                     credential_url: None,
+                    fallback: None,
                 }),
                 gha: Some(GHACacheConfig {
                     enabled: true,
@@ -2964,6 +3190,7 @@ key_prefix = "cosprefix"
                     password: Some("new_passwd".to_owned()),
                     db: 12,
                     ttl: 24 * 3600,
+                    io_timeout_secs: None,
                     key_prefix: "/my/redis/cache".into(),
                     rw_mode: CacheModeConfig::ReadWrite,
                 }),
@@ -3016,13 +3243,13 @@ key_prefix = "cosprefix"
                 auth: DistAuth::Token {
                     token: "secrettoken".to_owned()
                 },
-                #[cfg(any(feature = "dist-client", feature = "dist-server"))]
+                #[cfg(any_dist)]
                 scheduler_url: Some(
                     parse_http_url("http://1.2.3.4:10600")
                         .map(|url| { HTTPUrl::from_url(url) })
                         .expect("Scheduler url must be valid url str")
                 ),
-                #[cfg(not(any(feature = "dist-client", feature = "dist-server")))]
+                #[cfg(not(any_dist))]
                 scheduler_url: Some("http://1.2.3.4:10600".to_owned()),
                 cache_dir: PathBuf::from("/home/user/.cache/sccache-dist-client"),
                 toolchains: vec![],
@@ -3095,7 +3322,7 @@ fn server_toml_parse() {
             },
             toolchain_cache_size: 10737418240,
         }
-    )
+    );
 }
 
 #[test]
@@ -3123,11 +3350,36 @@ size = "7g"
                 toolchain_cache_size: 5 * 1024 * 1024 * 1024,
                 ..Default::default()
             },
-            server_startup_timeout_ms: None,
-            basedirs: vec![],
-            client_side_mode: false,
+            ..Default::default()
         }
     );
+}
+
+#[test]
+#[serial(config_from_env)]
+fn test_dist_client_cache_dir_env_overrides_file_config() {
+    for env_cache_dir in [PathBuf::from("/env-dist-cache"), PathBuf::new()] {
+        let env_conf = temp_env::with_var(
+            "SCCACHE_DIST_CLIENT_CACHE_DIR",
+            Some(&env_cache_dir),
+            config_from_env,
+        )
+        .unwrap();
+
+        let config = Config::from_env_and_file_configs(
+            env_conf,
+            FileConfig {
+                dist: DistConfig {
+                    cache_dir: PathBuf::from("/file-dist-cache"),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        assert_eq!(config.dist.cache_dir, env_cache_dir);
+    }
 }
 
 // Integration tests: Config normalization + strip_basedirs usage
@@ -3139,18 +3391,11 @@ fn test_integration_config_normalizes_and_strips() {
     use crate::util::strip_basedirs;
     use std::borrow::Cow;
 
-    let env_conf = EnvConfig {
-        cache: Default::default(),
-        basedirs: None,
-        client_side_mode: None,
-    };
+    let env_conf = EnvConfig::default();
 
     let file_conf = FileConfig {
-        cache: Default::default(),
-        dist: Default::default(),
-        server_startup_timeout_ms: None,
         basedirs: vec!["/home/user/project".to_string()],
-        client_side_mode: false,
+        ..Default::default()
     };
 
     let config = Config::from_env_and_file_configs(env_conf, file_conf).unwrap();
@@ -3174,18 +3419,11 @@ fn test_integration_normalized_path_with_double_slashes() {
     // Test that Config normalizes paths with double slashes
     use crate::util::strip_basedirs;
 
-    let env_conf = EnvConfig {
-        cache: Default::default(),
-        basedirs: None,
-        client_side_mode: None,
-    };
+    let env_conf = EnvConfig::default();
 
     let file_conf = FileConfig {
-        cache: Default::default(),
-        dist: Default::default(),
-        server_startup_timeout_ms: None,
         basedirs: vec!["/home//user///project/".to_string()],
-        client_side_mode: false,
+        ..Default::default()
     };
 
     let config = Config::from_env_and_file_configs(env_conf, file_conf).unwrap();
@@ -3205,18 +3443,11 @@ fn test_integration_windows_path_normalization() {
     // Test that Config normalizes Windows paths correctly
     use crate::util::strip_basedirs;
 
-    let env_conf = EnvConfig {
-        cache: Default::default(),
-        basedirs: None,
-        client_side_mode: None,
-    };
+    let env_conf = EnvConfig::default();
 
     let file_conf = FileConfig {
-        cache: Default::default(),
-        dist: Default::default(),
-        server_startup_timeout_ms: None,
         basedirs: vec!["C:\\Users\\Test\\Project".to_string()],
-        client_side_mode: false,
+        ..Default::default()
     };
 
     let config = Config::from_env_and_file_configs(env_conf, file_conf).unwrap();
@@ -3237,18 +3468,11 @@ fn test_integration_cow_borrowed_when_no_match() {
     use crate::util::strip_basedirs;
     use std::borrow::Cow;
 
-    let env_conf = EnvConfig {
-        cache: Default::default(),
-        basedirs: None,
-        client_side_mode: None,
-    };
+    let env_conf = EnvConfig::default();
 
     let file_conf = FileConfig {
-        cache: Default::default(),
-        dist: Default::default(),
-        server_startup_timeout_ms: None,
         basedirs: vec!["/home/user/project".to_string()],
-        client_side_mode: false,
+        ..Default::default()
     };
 
     let config = Config::from_env_and_file_configs(env_conf, file_conf).unwrap();
@@ -3269,19 +3493,9 @@ fn test_integration_cow_borrowed_when_empty_basedirs() {
     use crate::util::strip_basedirs;
     use std::borrow::Cow;
 
-    let env_conf = EnvConfig {
-        cache: Default::default(),
-        basedirs: None,
-        client_side_mode: None,
-    };
+    let env_conf = EnvConfig::default();
 
-    let file_conf = FileConfig {
-        cache: Default::default(),
-        dist: Default::default(),
-        server_startup_timeout_ms: None,
-        basedirs: vec![],
-        client_side_mode: false,
-    };
+    let file_conf = FileConfig::default();
 
     let config = Config::from_env_and_file_configs(env_conf, file_conf).unwrap();
     assert!(config.basedirs.is_empty());
@@ -3300,18 +3514,11 @@ fn test_integration_multiple_basedirs_longest_match() {
     // Test that strip_basedirs prefers longest match with normalized basedirs
     use crate::util::strip_basedirs;
 
-    let env_conf = EnvConfig {
-        cache: Default::default(),
-        basedirs: None,
-        client_side_mode: None,
-    };
+    let env_conf = EnvConfig::default();
 
     let file_conf = FileConfig {
-        cache: Default::default(),
-        dist: Default::default(),
-        server_startup_timeout_ms: None,
         basedirs: vec!["/home/user".to_string(), "/home/user/project".to_string()],
-        client_side_mode: false,
+        ..Default::default()
     };
 
     let config = Config::from_env_and_file_configs(env_conf, file_conf).unwrap();
@@ -3336,18 +3543,11 @@ fn test_integration_paths_with_dots_normalized() {
     // Test that paths with . and .. are normalized correctly
     use crate::util::strip_basedirs;
 
-    let env_conf = EnvConfig {
-        cache: Default::default(),
-        basedirs: None,
-        client_side_mode: None,
-    };
+    let env_conf = EnvConfig::default();
 
     let file_conf = FileConfig {
-        cache: Default::default(),
-        dist: Default::default(),
-        server_startup_timeout_ms: None,
         basedirs: vec!["/home/user/./project/../project".to_string()],
-        client_side_mode: false,
+        ..Default::default()
     };
 
     let config = Config::from_env_and_file_configs(env_conf, file_conf).unwrap();
@@ -3368,18 +3568,11 @@ fn test_integration_windows_mixed_slashes() {
     // Test Windows path with mixed slashes in preprocessor output
     use crate::util::strip_basedirs;
 
-    let env_conf = EnvConfig {
-        cache: Default::default(),
-        basedirs: None,
-        client_side_mode: None,
-    };
+    let env_conf = EnvConfig::default();
 
     let file_conf = FileConfig {
-        cache: Default::default(),
-        dist: Default::default(),
-        server_startup_timeout_ms: None,
         basedirs: vec!["C:\\Users\\test\\project".to_string()],
-        client_side_mode: false,
+        ..Default::default()
     };
 
     let config = Config::from_env_and_file_configs(env_conf, file_conf).unwrap();
@@ -3401,17 +3594,15 @@ fn test_integration_env_variable_to_strip() {
     // Test full flow: SCCACHE_BASEDIRS env var -> Config -> strip_basedirs
     use crate::util::strip_basedirs;
 
-    unsafe {
-        env::set_var("SCCACHE_BASEDIRS", "/home/user/project:/tmp/build");
-    }
-
-    let env_conf = config_from_env().unwrap();
-    let file_conf = FileConfig::default();
-    let config = Config::from_env_and_file_configs(env_conf, file_conf).unwrap();
-
-    unsafe {
-        env::remove_var("SCCACHE_BASEDIRS");
-    }
+    let config = temp_env::with_var(
+        "SCCACHE_BASEDIRS",
+        Some("/home/user/project:/tmp/build"),
+        || {
+            let env_conf = config_from_env().unwrap();
+            let file_conf = FileConfig::default();
+            Config::from_env_and_file_configs(env_conf, file_conf).unwrap()
+        },
+    );
 
     // Should have two normalized basedirs
     assert_eq!(config.basedirs.len(), 2);
@@ -3473,64 +3664,52 @@ no_credentials = false
 }
 
 #[test]
-fn test_get_cache_levels_single_cache() {
-    let configs = CacheConfigs {
-        s3: Some(S3CacheConfig {
-            bucket: "test".to_string(),
-            region: None,
-            key_prefix: String::new(),
-            no_credentials: false,
-            endpoint: None,
-            use_ssl: None,
-            server_side_encryption: None,
-            server_side_encryption_aws_kms: None,
-            server_side_encryption_kms_key_id: None,
-            enable_virtual_host_style: None,
-            rw_mode: CacheModeConfig::ReadWrite,
-        }),
-        ..Default::default()
-    };
-
-    let levels = configs.get_cache_levels().expect("Should get single cache");
-    assert_eq!(levels.len(), 1);
+fn test_cache_type_by_name_unknown() {
+    let err = CacheConfigs::default()
+        .cache_type_by_name("Unknown_Cache")
+        .unwrap_err();
+    assert_eq!(err.to_string(), "Unknown cache level: 'Unknown_Cache'");
 }
 
 #[test]
-fn test_get_cache_levels_invalid_level() {
+#[cfg(feature = "cos")]
+fn test_cache_type_by_name_cos() {
+    let cos = COSCacheConfig {
+        bucket: "name".to_owned(),
+        endpoint: None,
+        key_prefix: String::new(),
+        rw_mode: CacheModeConfig::ReadWrite,
+    };
     let configs = CacheConfigs {
-        multilevel: Some(MultiLevelConfig {
-            chain: vec!["unknown_cache".to_string()],
-            write_error_policy: WriteErrorPolicy::default(),
-        }),
+        cos: Some(cos.clone()),
         ..Default::default()
     };
 
-    let result = configs.get_cache_levels();
-    assert!(result.is_err());
-    assert!(
-        result
-            .unwrap_err()
-            .to_string()
-            .contains("Unknown cache level")
+    assert_eq!(
+        configs.cache_type_by_name("cos").unwrap(),
+        Some(CacheType::COS(cos.clone()))
+    );
+    assert_eq!(
+        configs.cache_type_by_name("COS").unwrap(),
+        Some(CacheType::COS(cos))
     );
 }
 
 #[test]
-fn test_get_cache_levels_missing_config() {
-    let configs = CacheConfigs {
-        multilevel: Some(MultiLevelConfig {
-            chain: vec!["s3".to_string()],
-            write_error_policy: WriteErrorPolicy::default(),
-        }),
-        ..Default::default()
-    };
-
-    let result = configs.get_cache_levels();
-    assert!(result.is_err());
-    assert!(
-        result
-            .unwrap_err()
-            .to_string()
-            .contains("S3 cache not configured")
-    );
+fn test_cache_type_by_name_matches_features() {
+    let configs = CacheConfigs::default();
+    for &(name, enabled) in REMOTE_CACHES {
+        let upper = name.to_ascii_uppercase();
+        for level in [name, upper.as_str()] {
+            let result = configs.cache_type_by_name(level);
+            if enabled {
+                assert!(matches!(result, Ok(None)), "'{level}': {result:?}");
+            } else {
+                assert_eq!(
+                    result.unwrap_err().to_string(),
+                    format!("Cache level '{level}' requires the '{name}' feature")
+                );
+            }
+        }
+    }
 }

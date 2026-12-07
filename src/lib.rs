@@ -40,6 +40,7 @@ mod commands;
 mod compiler;
 pub mod config;
 pub mod dist;
+mod dtlto;
 mod jobserver;
 pub mod lru_disk_cache;
 mod mock_command;
@@ -48,6 +49,10 @@ mod protocol;
 pub mod server;
 #[doc(hidden)]
 pub mod util;
+
+// For benches/sccache_bench.rs.
+#[doc(hidden)]
+pub use compiler::PreprocessorCacheEntry;
 
 use std::env;
 
@@ -61,25 +66,50 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// logging for sccache, and sccache-dist.
 pub const LOGGING_ENV: &str = "SCCACHE_LOG";
 
-pub fn main() {
-    init_logging();
+// See `--cfg pgo_training` in scripts/build-pgo.sh.
+#[cfg(all(pgo_training, windows))]
+unsafe extern "C" {
+    fn __llvm_profile_write_file() -> i32;
+}
 
+/// Terminates the process with `code`, flushing the PGO counters when the
+/// binary was built for profile training on Windows.
+fn exit(code: i32) -> ! {
+    #[cfg(all(pgo_training, windows))]
+    // SAFETY: the profiling runtime that defines it is linked in by the
+    // `-Cprofile-generate` build that sets this cfg.
+    unsafe {
+        __llvm_profile_write_file();
+    }
+    std::process::exit(code)
+}
+
+pub fn main() {
     let command = match cmdline::try_parse() {
         Ok(cmd) => cmd,
         Err(e) => match e.downcast::<clap::error::Error>() {
-            // If the error is from clap then let them handle formatting and exiting
-            Ok(clap_err) => clap_err.exit(),
+            // Not `clap_err.exit()`: `--version` must also go through `exit`, the
+            // PGO training reads the profile it writes to find sccache's.
+            Ok(clap_err) => {
+                let _ = clap_err.print();
+                exit(clap_err.exit_code())
+            }
             Err(some_other_err) => {
                 println!("sccache: {some_other_err}");
                 for source in some_other_err.chain().skip(1) {
                     println!("sccache: caused by: {source}");
                 }
-                std::process::exit(1);
+                exit(1);
             }
         },
     };
 
-    std::process::exit(match commands::run_command(command) {
+    if let Err(e) = init_logging(&command) {
+        eprintln!("sccache: error: {}", e);
+        exit(2);
+    }
+
+    exit(match commands::run_command(command) {
         Ok(s) => s,
         Err(e) => {
             eprintln!("sccache: error: {}", e);
@@ -91,7 +121,7 @@ pub fn main() {
     });
 }
 
-fn init_logging() {
+fn init_logging(command: &cmdline::Command) -> anyhow::Result<()> {
     if env::var(LOGGING_ENV).is_ok() {
         let mut builder = env_logger::Builder::from_env(LOGGING_ENV);
 
@@ -100,9 +130,20 @@ fn init_logging() {
             builder.format_timestamp_millis();
         }
 
-        match builder.try_init() {
-            Ok(_) => (),
-            Err(e) => panic!("Failed to initialize logging: {:?}", e),
+        // A compiler wrapper (`sccache <compiler> ...`) shares stderr with the
+        // wrapped compiler, and build tools such as libtool treat anything on
+        // stderr from a feature probe as a failure. SCCACHE_ERROR_LOG moves the
+        // client's records to that file, as it already does for the server.
+        if matches!(command, cmdline::Command::Compile { .. })
+            && env::var("SCCACHE_ERROR_LOG").is_ok_and(|path| !path.is_empty())
+        {
+            let file = commands::create_error_log()?;
+            builder.target(env_logger::Target::Pipe(Box::new(file)));
         }
+
+        builder
+            .try_init()
+            .map_err(|e| anyhow::anyhow!("Failed to initialize logging: {e:?}"))?;
     }
+    Ok(())
 }

@@ -12,12 +12,13 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::cache::{IpcStorage, storage_from_config};
+use crate::cache::{CacheMode, CacheStorage as _, IpcStorage, storage_from_config};
 use crate::client::{ServerConnection, connect_to_server, connect_with_retry};
 use crate::cmdline::{Command, StatsFormat};
 use crate::compiler::{ColorMode, is_rmeta_artifact_notification};
-use crate::config::{Config, default_disk_cache_dir};
+use crate::config::Config;
 use crate::jobserver::Client;
+use crate::lru_disk_cache::CACHEDIR_TAG_FILE_NAME;
 use crate::mock_command::{CommandChild, CommandCreatorSync, ProcessCommandCreator, RunCommand};
 use crate::protocol::{Compile, CompileFinished, CompileResponse, Request, Response};
 use crate::server::{self, DistInfo, ServerInfo, ServerStartup, ServerStats};
@@ -41,7 +42,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use strip_ansi_escapes::Writer;
 use tokio::io::AsyncReadExt;
-use tokio::runtime::{Builder, Runtime};
+use tokio::runtime::Runtime;
 use walkdir::WalkDir;
 use which::which_in;
 
@@ -156,7 +157,7 @@ fn redirect_stderr(f: File) {
 }
 
 /// Create the log file and return an error if cannot be created
-fn create_error_log() -> Result<File> {
+pub(crate) fn create_error_log() -> Result<File> {
     trace!("Create the log file");
     let name = match env::var("SCCACHE_ERROR_LOG") {
         Ok(filename) if !filename.is_empty() => filename,
@@ -364,17 +365,27 @@ pub fn request_zero_stats(mut conn: ServerConnection) -> Result<()> {
     }
 }
 
-/// Send a `GetStats` request to the server, and return the `ServerInfo` request if successful.
-pub fn request_stats(mut conn: ServerConnection) -> Result<ServerInfo> {
-    debug!("request_stats");
+pub(crate) fn request_stats_with_cache_mode(
+    mut conn: ServerConnection,
+) -> Result<(ServerInfo, CacheMode)> {
+    debug!("request_stats_with_cache_mode");
     let response = conn.request(Request::GetStats).context(
         "Failed to send data to or receive data from server. Mismatch of client/server versions?",
     )?;
-    if let Response::Stats(stats) = response {
-        Ok(*stats)
+    let stats = if let Response::Stats(stats) = response {
+        *stats
     } else {
         bail!("Unexpected server response!")
-    }
+    };
+
+    let response = conn
+        .request(Request::StorageHandshake)
+        .context("failed to get effective cache mode from server")?;
+    let cache_mode = match response {
+        Response::StorageHandshake(info) => info.cache_mode,
+        _ => bail!("Unexpected server response!"),
+    };
+    Ok((stats, cache_mode))
 }
 
 /// Send a `DistStatus` request to the server, and return `DistStatus` if successful.
@@ -592,7 +603,7 @@ where
 ///   in which case its copy in compiler's stderr is dropped.
 #[allow(clippy::too_many_arguments)]
 fn handle_compile_result<T>(
-    mut creator: T,
+    creator: T,
     runtime: &mut Runtime,
     response: CompileResponse,
     finished: Option<CompileFinished>,
@@ -625,8 +636,39 @@ where
         }
     }
 
+    run_compiler_locally(
+        creator,
+        runtime,
+        forwarded_notification,
+        exe,
+        cmdline,
+        cwd,
+        stdout,
+        stderr,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_compiler_locally<T>(
+    mut creator: T,
+    runtime: &mut Runtime,
+    forwarded_notification: bool,
+    exe: &Path,
+    cmdline: Vec<OsString>,
+    cwd: &Path,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> Result<i32>
+where
+    T: CommandCreatorSync,
+{
     let mut cmd = creator.new_command_sync(exe);
     cmd.args(&cmdline).current_dir(cwd);
+    // `spawn` strips the jobserver from the environment, so without this
+    // a compile we run ourselves (bins, tests, proc-macros, links) gets none
+    // and rustc makes its own pool of one token per CPU. When it is opened by
+    // path, our jobserver is the build's own (see `Client::from_env_fifo`).
+    cmd.share_jobserver_if_fifo();
     if log_enabled!(Trace) {
         trace!("running command: {:?}", cmd);
     }
@@ -728,12 +770,14 @@ where
     trace!("do_compile_client_side");
     let exe_path = which_in(exe, path, cwd)?;
     let storage = IpcStorage::connect(conn)?;
+    let cache_mode = runtime.block_on(storage.check())?;
     let conn_arc = storage.conn();
     let (tx, _rx) = futures::channel::mpsc::channel(1);
     let (_, info) = server::WaitUntilZero::new();
     let service = server::SccacheService::<C>::new(
         server::DistClientContainer::new_disabled(),
         Arc::new(storage),
+        cache_mode,
         jobserver,
         runtime.handle().clone(),
         tx,
@@ -768,6 +812,19 @@ where
     Ok(exit_code)
 }
 
+#[derive(serde::Serialize)]
+struct StatsOutput<'a> {
+    #[serde(flatten)]
+    info: &'a ServerInfo,
+    effective_cache_mode: Option<CacheMode>,
+}
+
+fn empty_server_info(config: &Config) -> Result<ServerInfo> {
+    let runtime = new_client_runtime()?;
+    let storage = storage_from_config(config, runtime.handle()).ok();
+    runtime.block_on(ServerInfo::new(ServerStats::default(), storage.as_deref()))
+}
+
 /// Run `cmd` and return the process exit status.
 pub fn run_command(cmd: Command) -> Result<i32> {
     // Config isn't required for all commands, but if it's broken then we should flag
@@ -778,28 +835,38 @@ pub fn run_command(cmd: Command) -> Result<i32> {
     match cmd {
         Command::ShowStats(fmt, advanced) => {
             trace!("Command::ShowStats({:?})", fmt);
-            let stats = match connect_to_server(&get_addr()) {
-                Ok(srv) => request_stats(srv).context("failed to get stats from server")?,
+            let (stats, effective_cache_mode) = match connect_to_server(&get_addr()) {
+                Ok(srv) => {
+                    let (info, cache_mode) = request_stats_with_cache_mode(srv)
+                        .context("failed to get stats from server")?;
+                    (info, Some(cache_mode))
+                }
                 // If there is no server, spawning a new server would start with zero stats
                 // anyways, so we can just return (mostly) empty stats directly.
-                Err(_) => {
-                    let runtime = new_client_runtime()?;
-                    let storage = storage_from_config(config, runtime.handle()).ok();
-                    runtime.block_on(ServerInfo::new(ServerStats::default(), storage.as_deref()))?
-                }
+                Err(_) => (empty_server_info(config)?, None),
             };
             match fmt {
-                StatsFormat::Text => stats.print(advanced),
-                StatsFormat::Json => serde_json::to_writer(&mut io::stdout(), &stats)?,
+                StatsFormat::Text => stats.print(advanced, effective_cache_mode),
+                StatsFormat::Json => serde_json::to_writer(
+                    &mut io::stdout(),
+                    &StatsOutput {
+                        info: &stats,
+                        effective_cache_mode,
+                    },
+                )?,
             }
         }
         Command::DebugPreprocessorCacheEntries => {
             trace!("Command::DebugPreprocessorCacheEntries");
-            let entries_dir = default_disk_cache_dir().join("preprocessor");
+            let entries_dir = config.fallback_cache.dir.join("preprocessor");
             for entry in WalkDir::new(entries_dir).sort_by_file_name() {
                 let preprocessor_cache_entry_file = entry?;
                 let path = preprocessor_cache_entry_file.path();
-                if !path.is_file() {
+                if !path.is_file()
+                    || preprocessor_cache_entry_file.file_name() == CACHEDIR_TAG_FILE_NAME
+                {
+                    // The cache-directory tag is metadata for backup tools,
+                    // not an entry (see lru_disk_cache).
                     continue;
                 }
                 println!("=========================");
@@ -847,7 +914,7 @@ pub fn run_command(cmd: Command) -> Result<i32> {
             println!("Stopping sccache server...");
             let server = connect_to_server(&get_addr()).context("couldn't connect to server")?;
             let stats = request_shutdown(server)?;
-            stats.print(false);
+            stats.print(false, None);
         }
         Command::ZeroStats => {
             trace!("Command::ZeroStats");
@@ -944,6 +1011,10 @@ pub fn run_command(cmd: Command) -> Result<i32> {
         Command::PackageToolchain(_executable, _out) => bail!(
             "Toolchain packaging not compiled in, please rebuild with the dist-client feature"
         ),
+        Command::Dtlto(jobs) => {
+            trace!("Command::Dtlto({})", jobs.display());
+            return crate::dtlto::run(&jobs);
+        }
         Command::Compile {
             exe,
             cmdline,
@@ -952,13 +1023,20 @@ pub fn run_command(cmd: Command) -> Result<i32> {
         } => {
             trace!("Command::Compile {{ {:?}, {:?}, {:?} }}", exe, cmdline, cwd);
 
+            // With the opt-in, `-C incremental=` compiles are left uncached (CannotCache),
+            // or cached with `cache`.
+            let allow_incremental =
+                env::var("SCCACHE_ALLOW_INCREMENTAL").is_ok_and(|v| v == "1" || v == "cache");
             let incr_env_strs = ["CARGO_BUILD_INCREMENTAL", "CARGO_INCREMENTAL"];
             incr_env_strs
                 .iter()
                 .for_each(|incr_str| match env::var(incr_str) {
-                    Ok(incr_val) if incr_val == "1" => {
+                    Ok(incr_val) if incr_val == "1" && !allow_incremental => {
                         println!(
-                            "sccache: incremental compilation is prohibited: Unset {} to continue.",
+                            "sccache: incremental compilation is prohibited: Unset {} to \
+                             continue, or set SCCACHE_ALLOW_INCREMENTAL=1 to keep caching \
+                             the non-incremental parts of the build, or \
+                             SCCACHE_ALLOW_INCREMENTAL=cache to cache incremental crates too.",
                             incr_str
                         );
                         std::process::exit(1);
@@ -966,16 +1044,35 @@ pub fn run_command(cmd: Command) -> Result<i32> {
                     _ => (),
                 });
 
-            let jobserver = Client::new();
-            let conn = connect_or_start_server(&get_addr(), startup_timeout)?;
+            let jobserver = Client::from_env_fifo().unwrap_or_else(Client::new);
+            let conn = match connect_or_start_server(&get_addr(), startup_timeout) {
+                Ok(conn) => conn,
+                Err(error) if ignore_all_server_io_errors() => {
+                    eprintln!(
+                        "sccache: warning: failed to connect to or start server, \
+                         compiling locally instead: {error:#}"
+                    );
+                    let mut runtime = new_client_runtime()?;
+                    let exe = which_in(Path::new(&exe), env::var_os("PATH"), &cwd)?;
+                    return run_compiler_locally(
+                        ProcessCommandCreator::new(&jobserver),
+                        &mut runtime,
+                        false,
+                        &exe,
+                        cmdline,
+                        &cwd,
+                        &mut io::stdout(),
+                        &mut io::stderr(),
+                    )
+                    .context("failed to execute compiler locally");
+                }
+                Err(error) => return Err(error),
+            };
+            // One compile needs no worker threads of its own: starting two in
+            // every invocation cost about 1ms per cache hit. The blocking
+            // thread pool still absorbs zstd/zip work.
+            let mut runtime = new_client_runtime()?;
             if config.client_side_mode {
-                // Under make -jN each CLI process gets only 2 worker threads;
-                // one for preprocessing/compilation and one for IPC.  The
-                // blocking thread pool absorbs zstd/zip work.
-                let mut runtime = Builder::new_multi_thread()
-                    .worker_threads(2)
-                    .enable_all()
-                    .build()?;
                 let res = do_compile_client_side::<ProcessCommandCreator>(
                     &jobserver,
                     &mut runtime,
@@ -990,7 +1087,6 @@ pub fn run_command(cmd: Command) -> Result<i32> {
                 );
                 return res.context("failed to execute compile");
             }
-            let mut runtime = new_client_runtime()?;
             let res = do_compile(
                 ProcessCommandCreator::new(&jobserver),
                 &mut runtime,
@@ -1027,6 +1123,24 @@ mod test {
             .unwrap()
     }
 
+    #[test]
+    fn stats_output_serializes_effective_cache_mode() {
+        let runtime = make_runtime();
+        let info = runtime
+            .block_on(ServerInfo::new(ServerStats::default(), None))
+            .unwrap();
+        let output = serde_json::to_value(StatsOutput {
+            info: &info,
+            effective_cache_mode: Some(CacheMode::ReadOnly),
+        })
+        .unwrap();
+
+        assert_eq!(
+            output.get("effective_cache_mode"),
+            Some(&serde_json::Value::String("ReadOnly".to_owned()))
+        );
+    }
+
     /// A `Connection` that immediately returns EOF on reads and discards writes.
     /// Used to simulate a server that disconnects before sending `CompileFinished`.
     struct DisconnectedConnection;
@@ -1050,6 +1164,77 @@ mod test {
         fn try_clone(&self) -> io::Result<Box<dyn Connection>> {
             Ok(Box::new(DisconnectedConnection))
         }
+    }
+
+    /// A compile the client runs itself gets the build's `fifo:` jobserver,
+    /// and only through a client opened on it: if that failed and we fell
+    /// back to a private pool, the compile gets no jobserver. The environment
+    /// is per process, so the test runs itself again in a child with
+    /// `CARGO_MAKEFLAGS` set.
+    #[test]
+    #[cfg(unix)]
+    fn local_compile_gets_fifo_jobserver() {
+        const OUT: &str = "SCCACHE_TEST_FIFO_JOBSERVER_OUT";
+        if let Some(out) = env::var_os(OUT) {
+            let compile = |client: &Client, out: &Path| {
+                let mut runtime = make_runtime();
+                let cmdline = vec![
+                    OsString::from("-c"),
+                    OsString::from("printf %s \"$CARGO_MAKEFLAGS\" > \"$1\""),
+                    OsString::from("sh"),
+                    out.into(),
+                ];
+                handle_compile_result(
+                    <ProcessCommandCreator as CommandCreatorSync>::new(client),
+                    &mut runtime,
+                    CompileResponse::UnhandledCompile,
+                    None,
+                    false,
+                    Path::new("/bin/sh"),
+                    cmdline,
+                    Path::new("/"),
+                    &mut vec![],
+                    &mut vec![],
+                )
+                .unwrap()
+            };
+            let out = std::path::PathBuf::from(out);
+            let client = Client::from_env_fifo().expect("fifo jobserver from the environment");
+            assert_eq!(compile(&client, &out), 0);
+            assert_eq!(
+                compile(&Client::new_num(1), &out.with_extension("private")),
+                0
+            );
+            return;
+        }
+
+        let tempdir = tempfile::tempdir().unwrap();
+        let fifo = tempdir.path().join("jobserver");
+        let fifo_c = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+        // SAFETY: a valid NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(fifo_c.as_ptr(), 0o600) }, 0);
+        let out = tempdir.path().join("cargo_makeflags");
+        let status = std::process::Command::new(env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "commands::test::local_compile_gets_fifo_jobserver",
+                "--nocapture",
+            ])
+            .env(
+                "CARGO_MAKEFLAGS",
+                format!("-j2 --jobserver-auth=fifo:{}", fifo.display()),
+            )
+            .env(OUT, &out)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let seen = std::fs::read_to_string(&out).unwrap();
+        assert!(
+            seen.contains(&format!("--jobserver-auth=fifo:{}", fifo.display())),
+            "the compile got {seen:?}"
+        );
+        let seen = std::fs::read_to_string(out.with_extension("private")).unwrap();
+        assert_eq!(seen, "", "a private pool is not handed on");
     }
 
     /// A mid-compile server disconnect: the server sends CompileStarted then drops the

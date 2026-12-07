@@ -56,7 +56,7 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::{self, Stdio};
 use std::str;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
 
@@ -212,11 +212,10 @@ impl CompileCommandImpl for SingleCompileCommand {
         } = self;
         // Resolve compiler avoiding ccache wrappers to prevent double-caching.
         let resolved_executable = resolve_compiler_avoiding_wrapper(executable, env_vars);
-        let mut cmd = creator.clone().new_command_sync(&resolved_executable);
-        cmd.args(arguments)
-            .env_clear()
-            .envs(env_vars.clone())
-            .current_dir(cwd);
+        let mut cmd = creator
+            .clone()
+            .new_command_with_env(&resolved_executable, env_vars.iter().cloned());
+        cmd.args(arguments).current_dir(cwd);
         if *share_jobserver {
             cmd.share_jobserver();
         }
@@ -247,7 +246,34 @@ pub enum CompilerKind {
 // Used for tests
 // Need to be consistent with `Language`
 #[allow(dead_code)]
-const EXPECTED_LANGUAGE_COUNT: usize = 21;
+const EXPECTED_LANGUAGE_COUNT: usize = 22;
+
+const DEFAULT_CACHE_READ_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// How long a cache lookup may take before the compilation runs locally
+/// instead, from `SCCACHE_CACHE_READ_TIMEOUT_SECS`.
+fn cache_read_timeout() -> Duration {
+    static TIMEOUT: LazyLock<Duration> = LazyLock::new(|| {
+        parse_cache_read_timeout(env::var("SCCACHE_CACHE_READ_TIMEOUT_SECS").ok().as_deref())
+    });
+    *TIMEOUT
+}
+
+fn parse_cache_read_timeout(value: Option<&str>) -> Duration {
+    let Some(value) = value.map(str::trim).filter(|v| !v.is_empty()) else {
+        return DEFAULT_CACHE_READ_TIMEOUT;
+    };
+    match value.parse::<u64>() {
+        Ok(secs) if secs > 0 => Duration::from_secs(secs),
+        _ => {
+            warn!(
+                "Ignoring invalid SCCACHE_CACHE_READ_TIMEOUT_SECS value {value:?}, using {}s",
+                DEFAULT_CACHE_READ_TIMEOUT.as_secs()
+            );
+            DEFAULT_CACHE_READ_TIMEOUT
+        }
+    }
+}
 
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 pub enum Language {
@@ -273,6 +299,7 @@ pub enum Language {
     Rust,
     Hip,
     CxxModule,
+    LlvmIr,
 }
 
 impl Language {
@@ -330,6 +357,7 @@ impl Language {
             Language::Rust => "rust",
             Language::Hip => "hip",
             Language::CxxModule => "c++-module",
+            Language::LlvmIr => "llvm-ir",
         }
     }
 
@@ -342,6 +370,7 @@ impl Language {
                 | Language::ObjectiveCPreprocessed
                 | Language::ObjectiveCxxPreprocessed
                 | Language::Rust
+                | Language::LlvmIr
         )
     }
 
@@ -392,6 +421,7 @@ impl Language {
             Language::Hip => Some("hip"),
             Language::GenericHeader => None, // Let the compiler decide
             Language::CxxModule => Some("c++-module"),
+            Language::LlvmIr => Some("ir"),
         }
     }
 
@@ -432,6 +462,7 @@ impl CompilerKind {
             Language::Cubin => "CUBIN",
             Language::Rust => "Rust",
             Language::Hip => "HIP",
+            Language::LlvmIr => "LLVM IR",
         }
         .to_string()
     }
@@ -583,7 +614,7 @@ where
             out_pretty,
             fmt_duration_as_secs(&start.elapsed())
         );
-        let (key, compilation, weak_toolchain_key) = match result {
+        let (key, compilation, weak_toolchain_key, direct_cache_type) = match result {
             Err(e) => {
                 return match e.downcast::<ProcessError>() {
                     Ok(ProcessError(output)) => {
@@ -597,7 +628,8 @@ where
                 key,
                 compilation,
                 weak_toolchain_key,
-            }) => (key, compilation, weak_toolchain_key),
+                direct_cache_type,
+            }) => (key, compilation, weak_toolchain_key, direct_cache_type),
         };
         debug!("[{}]: Hash key: {}", out_pretty, key);
         // If `ForceRecache` is enabled, we won't check the cache.
@@ -614,7 +646,7 @@ where
 
         // Set a maximum time limit for the cache to respond before we forge
         // ahead ourselves with a compilation.
-        let timeout = Duration::new(60, 0);
+        let timeout = cache_read_timeout();
         let cache_status = async {
             let res = tokio::time::timeout(timeout, cache_status).await;
             let duration = start.elapsed();
@@ -639,7 +671,7 @@ where
                 );
                 let output = process::Output {
                     status: exit_status(0),
-                    stdout: entry.get_stdout(),
+                    stdout: compilation.cached_stdout(entry.get_stdout()),
                     stderr: entry.get_stderr(),
                 };
 
@@ -664,7 +696,7 @@ where
                     outputs.clone()
                 };
 
-                let hit = CompileResult::CacheHit(duration);
+                let hit = CompileResult::CacheHit(duration, direct_cache_type);
                 match entry.extract_objects(filtered_outputs, &pool).await {
                     Ok(()) => Ok(CacheLookupResult::Success(hit, output)),
                     Err(e) => {
@@ -833,7 +865,13 @@ where
                 };
                 let future = Box::pin(future);
                 Ok((
-                    CompileResult::CacheMiss(miss_type, dist_type, duration_compilation, future),
+                    CompileResult::CacheMiss(
+                        miss_type,
+                        dist_type,
+                        duration_compilation,
+                        direct_cache_type,
+                        future,
+                    ),
                     compiler_result,
                 ))
             }
@@ -1139,6 +1177,11 @@ where
         true
     }
 
+    /// Adjust the stdout replayed from a cache hit for this compilation.
+    fn cached_stdout(&self, stdout: Vec<u8>) -> Vec<u8> {
+        stdout
+    }
+
     /// Returns an iterator over the results of this compilation.
     ///
     /// Each item is a descriptive (and unique) name of the output paired with
@@ -1182,6 +1225,8 @@ where
     pub compilation: Box<dyn Compilation<T> + 'static>,
     /// A weak key that may be used to identify the toolchain
     pub weak_toolchain_key: String,
+    /// The type of direct cache that was performed for a compiler command.
+    pub direct_cache_type: DirectCacheType,
 }
 
 /// Possible results of parsing compiler arguments.
@@ -1224,6 +1269,14 @@ pub enum DistType {
     Error,
 }
 
+/// Specifics about the direct cache hit types for direct mode.
+#[derive(Debug, PartialEq, Eq, Copy, Clone)]
+pub enum DirectCacheType {
+    Hit,
+    Miss,
+    NotAttempted,
+}
+
 /// Specifics about cache misses.
 #[derive(Debug, PartialEq, Eq)]
 pub enum MissType {
@@ -1250,7 +1303,7 @@ pub enum CompileResult {
     /// An error made the compilation not possible.
     Error,
     /// Result was found in cache.
-    CacheHit(Duration),
+    CacheHit(Duration, DirectCacheType),
     /// Result was not found in cache.
     ///
     /// The `CacheWriteFuture` will resolve when the result is finished
@@ -1259,6 +1312,7 @@ pub enum CompileResult {
         MissType,
         DistType,
         Duration, // Compilation time
+        DirectCacheType,
         Pin<Box<dyn Future<Output = Result<CacheWriteInfo>> + Send>>,
     ),
     /// Not in cache and do not cache the results of the compilation.
@@ -1283,9 +1337,15 @@ impl fmt::Debug for CompileResult {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
             CompileResult::Error => write!(f, "CompileResult::Error"),
-            CompileResult::CacheHit(ref d) => write!(f, "CompileResult::CacheHit({:?})", d),
-            CompileResult::CacheMiss(ref m, ref dt, ref d, _) => {
-                write!(f, "CompileResult::CacheMiss({:?}, {:?}, {:?}, _)", d, m, dt)
+            CompileResult::CacheHit(ref d, ref ht) => {
+                write!(f, "CompileResult::CacheHit({:?}, {:?})", d, ht)
+            }
+            CompileResult::CacheMiss(ref m, ref dt, ref d, ref ht, _) => {
+                write!(
+                    f,
+                    "CompileResult::CacheMiss({:?}, {:?}, {:?}, {:?}, _)",
+                    d, m, dt, ht
+                )
             }
             CompileResult::NotCached(ref dt, ref d) => {
                 write!(f, "CompileResult::NotCached({:?}, {:?}_", dt, d)
@@ -1305,10 +1365,11 @@ impl PartialEq<CompileResult> for CompileResult {
     fn eq(&self, other: &CompileResult) -> bool {
         match (self, other) {
             (&CompileResult::Error, &CompileResult::Error) => true,
-            (&CompileResult::CacheHit(_), &CompileResult::CacheHit(_)) => true,
-            (CompileResult::CacheMiss(m, dt, _, _), CompileResult::CacheMiss(n, dt2, _, _)) => {
-                m == n && dt == dt2
-            }
+            (CompileResult::CacheHit(_, ht), CompileResult::CacheHit(_, ht2)) => ht == ht2,
+            (
+                CompileResult::CacheMiss(m, dt, _, ht, _),
+                CompileResult::CacheMiss(n, dt2, _, ht2, _),
+            ) => m == n && dt == dt2 && ht == ht2,
             (CompileResult::NotCached(dt, _), CompileResult::NotCached(dt2, _)) => dt == dt2,
             (CompileResult::NotCacheable(dt, _), CompileResult::NotCacheable(dt2, _)) => dt == dt2,
             (CompileResult::CompileFailed(dt, _), CompileResult::CompileFailed(dt2, _)) => {
@@ -1554,14 +1615,16 @@ async fn resolve_rust_compiler<T>(
 where
     T: CommandCreatorSync,
 {
-    let mut child = creator.clone().new_command_sync(executable);
+    let mut child = creator
+        .clone()
+        .new_command_with_env(executable, env.iter().cloned());
     // We're wrapping rustc if the executable doesn't match the detected rustc_executable. In this case the wrapper
     // expects rustc as the first argument.
     if rustc_executable != executable {
         child.arg(&rustc_executable);
     }
 
-    child.env_clear().envs(env.to_vec()).args(&["-vV"]);
+    child.args(&["-vV"]);
 
     let rustc_vv = run_input_output(child, None).await.map(|output| {
         if let Ok(stdout) = String::from_utf8(output.stdout.clone())
@@ -2083,6 +2146,23 @@ mod test {
     use tokio::runtime::Runtime;
 
     #[test]
+    fn test_parse_cache_read_timeout() {
+        assert_eq!(parse_cache_read_timeout(Some("5")), Duration::from_secs(5));
+        assert_eq!(
+            parse_cache_read_timeout(Some(" 2 ")),
+            Duration::from_secs(2)
+        );
+        assert_eq!(parse_cache_read_timeout(None), DEFAULT_CACHE_READ_TIMEOUT);
+        for invalid in ["", "0", "-1", "1.5", "abc"] {
+            assert_eq!(
+                parse_cache_read_timeout(Some(invalid)),
+                DEFAULT_CACHE_READ_TIMEOUT,
+                "{invalid:?}"
+            );
+        }
+    }
+
+    #[test]
     fn test_c_preprocessing_consistent() {
         // Must contain all possible values from `Language`.
         // Cannot use `enum_iterator` because it adds macro to the real enum,
@@ -2109,6 +2189,7 @@ mod test {
             Language::Cubin,
             Language::Rust,
             Language::Hip,
+            Language::LlvmIr,
         ];
 
         assert_eq!(
@@ -2235,6 +2316,26 @@ mod test {
                 .wait()
                 .unwrap();
         }
+    }
+
+    #[test]
+    fn test_assembler_path_relative_path_entry_uses_client_cwd() {
+        let f = TestFixture::new();
+        let runtime = single_threaded_runtime();
+        let creator = new_creator();
+        let assembler = mk_bin(f.tempdir.path(), "tools/as").unwrap();
+        next_command(&creator, Ok(MockChild::new(exit_status(0), "as\n", "")));
+        let env = vec![(OsString::from("PATH"), OsString::from("tools"))];
+        let found = runtime
+            .block_on(assembler_path(
+                &creator,
+                Path::new("gcc"),
+                &[],
+                f.tempdir.path(),
+                &env,
+            ))
+            .unwrap();
+        assert_eq!(assembler, found.canonicalize().unwrap());
     }
 
     #[test]
@@ -3033,7 +3134,7 @@ LLVM version: 6.0",
         // Ensure that the object file was created.
         assert!(fs::metadata(&obj).map(|m| m.len() > 0).unwrap());
         match cached {
-            CompileResult::CacheMiss(MissType::Normal, DistType::NoDist, _, f) => {
+            CompileResult::CacheMiss(MissType::Normal, DistType::NoDist, _, _, f) => {
                 // wait on cache write future so we don't race with it!
                 f.wait().unwrap();
             }
@@ -3069,7 +3170,15 @@ LLVM version: 6.0",
             .unwrap();
         // Ensure that the object file was created.
         assert!(fs::metadata(&obj).map(|m| m.len() > 0).unwrap());
-        assert_eq!(CompileResult::CacheHit(Duration::new(0, 0)), cached);
+        let expected_direct = if preprocessor_cache_mode {
+            DirectCacheType::Miss
+        } else {
+            DirectCacheType::NotAttempted
+        };
+        assert_eq!(
+            CompileResult::CacheHit(Duration::new(0, 0), expected_direct),
+            cached
+        );
         assert_eq!(exit_status(0), res.status);
         assert_eq!(COMPILER_STDOUT, res.stdout.as_slice());
         assert_eq!(COMPILER_STDERR, res.stderr.as_slice());
@@ -3164,7 +3273,7 @@ LLVM version: 6.0",
         // Ensure that the object file was created.
         assert!(fs::metadata(&obj).map(|m| m.len() > 0).unwrap());
         match cached {
-            CompileResult::CacheMiss(MissType::Normal, DistType::Ok(_), _, f) => {
+            CompileResult::CacheMiss(MissType::Normal, DistType::Ok(_), _, _, f) => {
                 // wait on cache write future so we don't race with it!
                 f.wait().unwrap();
             }
@@ -3200,7 +3309,18 @@ LLVM version: 6.0",
             .unwrap();
         // Ensure that the object file was created.
         assert!(fs::metadata(&obj).map(|m| m.len() > 0).unwrap());
-        assert_eq!(CompileResult::CacheHit(Duration::new(0, 0)), cached);
+        // The mock preprocessor output contains no include markers, so no
+        // preprocessor cache entry is ever written: the direct lookup is
+        // attempted (and misses) only when preprocessor cache mode is on.
+        let expected_direct = if preprocessor_cache_mode {
+            DirectCacheType::Miss
+        } else {
+            DirectCacheType::NotAttempted
+        };
+        assert_eq!(
+            CompileResult::CacheHit(Duration::new(0, 0), expected_direct),
+            cached
+        );
         assert_eq!(exit_status(0), res.status);
         assert_eq!(COMPILER_STDOUT, res.stdout.as_slice());
         assert_eq!(COMPILER_STDERR, res.stderr.as_slice());
@@ -3285,7 +3405,7 @@ LLVM version: 6.0",
         // Ensure that the object file was created.
         assert!(fs::metadata(&obj).map(|m| m.len() > 0).unwrap());
         match cached {
-            CompileResult::CacheMiss(MissType::CacheReadError, DistType::NoDist, _, f) => {
+            CompileResult::CacheMiss(MissType::CacheReadError, DistType::NoDist, _, _, f) => {
                 // wait on cache write future so we don't race with it!
                 let _ = f.wait();
             }
@@ -3376,7 +3496,7 @@ LLVM version: 6.0",
             ))
             .unwrap();
         match cached {
-            CompileResult::CacheHit(duration) => {
+            CompileResult::CacheHit(duration, _) => {
                 assert!(duration >= storage_delay);
             }
             _ => panic!("Unexpected compile result: {:?}", cached),
@@ -3475,7 +3595,7 @@ LLVM version: 6.0",
         // Ensure that the object file was created.
         assert!(fs::metadata(&obj).map(|m| m.len() > 0).unwrap());
         match cached {
-            CompileResult::CacheMiss(MissType::Normal, DistType::NoDist, _, f) => {
+            CompileResult::CacheMiss(MissType::Normal, DistType::NoDist, _, _, f) => {
                 // wait on cache write future so we don't race with it!
                 f.wait().unwrap();
             }
@@ -3503,7 +3623,13 @@ LLVM version: 6.0",
         // Ensure that the object file was created.
         assert!(fs::metadata(&obj).map(|m| m.len() > 0).unwrap());
         match cached {
-            CompileResult::CacheMiss(MissType::ForcedRecache, DistType::NoDist, _, f) => {
+            CompileResult::CacheMiss(
+                MissType::ForcedRecache,
+                DistType::NoDist,
+                _,
+                DirectCacheType::NotAttempted,
+                f,
+            ) => {
                 // wait on cache write future so we don't race with it!
                 f.wait().unwrap();
             }
@@ -3603,6 +3729,89 @@ LLVM version: 6.0",
         assert_eq!(PREPROCESSOR_STDERR, res.stderr.as_slice());
         // Errors in preprocessing should remove the object file.
         assert!(fs::metadata(&obj).is_err());
+    }
+
+    // A compile that fails on the build server has to reach the client with its exit code; it used
+    // to arrive as "killed by signal 1".
+    #[test]
+    #[cfg(feature = "dist-client")]
+    fn test_compiler_get_cached_or_compile_dist_failed_compile() {
+        drop(env_logger::try_init());
+        let creator = new_creator();
+        let f = TestFixture::new();
+        let gcc = f.mk_bin("gcc").unwrap();
+        let runtime = Runtime::new().unwrap();
+        let pool = runtime.handle().clone();
+        let storage = DiskCache::new(
+            f.tempdir.path().join("cache"),
+            u64::MAX,
+            &pool,
+            PreprocessorCacheModeConfig::default(),
+            CacheMode::ReadWrite,
+            vec![],
+        );
+        let storage = Arc::new(storage);
+        next_command(
+            &creator,
+            Ok(MockChild::new(exit_status(0), "compiler_id=gcc", "")),
+        );
+        next_assembler(&creator, "GNU assembler (GNU Binutils) 2.42", "");
+        let c = get_compiler_info(
+            creator.clone(),
+            &gcc,
+            f.tempdir.path(),
+            &[],
+            &[],
+            &pool,
+            None,
+        )
+        .wait()
+        .unwrap()
+        .0;
+        next_command(
+            &creator,
+            Ok(MockChild::new(exit_status(0), "preprocessor output", "")),
+        );
+        const COMPILER_STDERR: &[u8] = b"foo.c:1: error: expected ';'";
+        let dist_client = test_dist::OneshotClient::new(1, vec![], COMPILER_STDERR.to_owned());
+        let service = server::SccacheService::mock_with_dist_client(
+            dist_client.clone(),
+            storage.clone(),
+            pool.clone(),
+        );
+        let arguments = ovec!["-c", "foo.c", "-o", "foo.o"];
+        let mut hasher = match c.parse_arguments(&arguments, ".".as_ref(), &[]) {
+            CompilerArguments::Ok(h) => h,
+            o => panic!("Bad result from parse_arguments: {:?}", o),
+        };
+        let (cached, res) = runtime
+            .block_on(async {
+                hasher
+                    .get_cached_or_compile(
+                        &service,
+                        Some(dist_client.clone()),
+                        creator.clone(),
+                        storage.clone(),
+                        arguments.clone(),
+                        f.tempdir.path().to_path_buf(),
+                        vec![],
+                        CacheControl::Default,
+                        pool.clone(),
+                    )
+                    .await
+            })
+            .unwrap();
+        match cached {
+            CompileResult::CompileFailed(DistType::Ok(_), _) => {}
+            _ => panic!("Unexpected compile result: {:?}", cached),
+        }
+        assert_eq!(res.status.code(), Some(1));
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::ExitStatusExt;
+            assert_eq!(res.status.signal(), None);
+        }
+        assert!(res.stderr.ends_with(COMPILER_STDERR));
     }
 
     #[test_case(true ; "with preprocessor cache")]
@@ -3712,7 +3921,13 @@ LLVM version: 6.0",
             // Ensure that the object file was created.
             assert!(fs::metadata(&obj).map(|m| m.len() > 0).unwrap());
             match cached {
-                CompileResult::CacheMiss(MissType::ForcedRecache, DistType::Error, _, f) => {
+                CompileResult::CacheMiss(
+                    MissType::ForcedRecache,
+                    DistType::Error,
+                    _,
+                    DirectCacheType::NotAttempted,
+                    f,
+                ) => {
                     // wait on cache write future so we don't race with it!
                     f.wait().unwrap();
                 }
@@ -3722,6 +3937,29 @@ LLVM version: 6.0",
             assert_eq!(COMPILER_STDOUT, res.stdout.as_slice());
             assert_eq!(COMPILER_STDERR, res.stderr.as_slice());
         }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn test_single_compile_command_uses_only_client_env() {
+        let runtime = Runtime::new().unwrap();
+        let storage = Arc::new(MockStorage::new(None, false));
+        let service: server::SccacheService<ProcessCommandCreator> =
+            server::SccacheService::mock_with_storage(storage, runtime.handle().clone());
+        let client = crate::jobserver::Client::new_num(1);
+        let creator = <ProcessCommandCreator as CommandCreator>::new(&client);
+        let cmd = SingleCompileCommand {
+            executable: "/usr/bin/env".into(),
+            arguments: vec![],
+            env_vars: vec![("SCCACHE_TEST_ONLY".into(), "1".into())],
+            cwd: std::env::temp_dir(),
+            share_jobserver: false,
+        };
+        let output = runtime.block_on(cmd.execute(&service, &creator)).unwrap();
+        assert_eq!(
+            String::from_utf8(output.stdout).unwrap(),
+            "SCCACHE_TEST_ONLY=1\n"
+        );
     }
 }
 

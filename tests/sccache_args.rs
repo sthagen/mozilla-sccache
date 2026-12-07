@@ -6,22 +6,71 @@ pub mod helpers;
 
 use anyhow::Result;
 use assert_cmd::prelude::*;
-use helpers::{SCCACHE_BIN, stop_sccache};
+use fs_err as fs;
+use helpers::sccache_command;
+#[cfg(any(unix, feature = "gcs", feature = "s3"))]
+use helpers::stop_sccache;
 use predicates::prelude::*;
-use serial_test::serial;
+use std::path::Path;
 use std::process::Command;
 
 #[macro_use]
 extern crate log;
 
+#[cfg(unix)]
+fn command_with_server_conn_failure() -> Result<(tempfile::TempDir, Command)> {
+    let tempdir = tempfile::tempdir()?;
+    let config = tempdir.path().join("config");
+    std::fs::write(&config, "")?;
+
+    let mut command = sccache_command();
+    command
+        .args(["rustc", "--version"])
+        .current_dir(tempdir.path())
+        .env("SCCACHE_CONF", config)
+        .env("SCCACHE_DIR", tempdir.path().join("cache"))
+        .env_remove("SCCACHE_IGNORE_SERVER_IO_ERROR")
+        // Force a connection to fail with an overlong unix domain socket path.
+        .env("SCCACHE_SERVER_UDS", "x".repeat(4096));
+
+    Ok((tempdir, command))
+}
+
+#[cfg(unix)]
 #[test]
-#[serial]
+fn test_server_conn_failure_falls_back() -> Result<()> {
+    let (_tempdir, mut command) = command_with_server_conn_failure()?;
+
+    command
+        .env("SCCACHE_IGNORE_SERVER_IO_ERROR", "1")
+        .assert()
+        .success()
+        .stdout(predicate::str::starts_with("rustc "))
+        .stderr(predicate::str::contains("compiling locally instead"));
+
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn test_server_conn_failure_errors() -> Result<()> {
+    let (_tempdir, mut command) = command_with_server_conn_failure()?;
+
+    command
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("sccache: error"));
+
+    Ok(())
+}
+
+#[test]
 #[cfg(feature = "gcs")]
 fn test_gcp_arg_check() -> Result<()> {
     trace!("sccache with log");
     stop_sccache()?;
 
-    let mut cmd = Command::new(SCCACHE_BIN.as_os_str());
+    let mut cmd = sccache_command();
     cmd.arg("--start-server")
         .env("SCCACHE_LOG", "debug")
         .env("SCCACHE_GCS_KEY_PATH", "foo.json");
@@ -32,7 +81,7 @@ fn test_gcp_arg_check() -> Result<()> {
 
     stop_sccache()?;
 
-    let mut cmd = Command::new(SCCACHE_BIN.as_os_str());
+    let mut cmd = sccache_command();
     cmd.arg("--start-server")
         .env("SCCACHE_LOG", "debug")
         .env("SCCACHE_GCS_OAUTH_URL", "http://127.0.0.1");
@@ -42,7 +91,7 @@ fn test_gcp_arg_check() -> Result<()> {
     ));
 
     stop_sccache()?;
-    let mut cmd = Command::new(SCCACHE_BIN.as_os_str());
+    let mut cmd = sccache_command();
     cmd.arg("--start-server")
         .env("SCCACHE_LOG", "debug")
         .env("SCCACHE_GCS_BUCKET", "b")
@@ -58,12 +107,11 @@ fn test_gcp_arg_check() -> Result<()> {
 }
 
 #[test]
-#[serial]
 #[cfg(feature = "s3")]
 fn test_s3_invalid_args() -> Result<()> {
     stop_sccache()?;
 
-    let mut cmd = Command::new(SCCACHE_BIN.as_os_str());
+    let mut cmd = sccache_command();
     cmd.arg("--start-server")
         .env("SCCACHE_LOG", "debug")
         .env("SCCACHE_BUCKET", "test")
@@ -76,4 +124,252 @@ fn test_s3_invalid_args() -> Result<()> {
         .stderr(predicate::str::contains("cache storage failed to read"));
 
     Ok(())
+}
+
+/// `sccache --dtlto` with the given job file, kept away from any user config
+/// and cache.
+fn dtlto_cmd(tempdir: &Path, jobs: &str) -> Result<Command> {
+    let jobs_file = tempdir.join("jobs.json");
+    fs::write(&jobs_file, jobs)?;
+    let mut cmd = sccache_command();
+    cmd.arg("--dtlto")
+        .arg(jobs_file)
+        .env("SCCACHE_CONF", tempdir.join("missing-config"))
+        .env("SCCACHE_DIR", tempdir.join("cache"))
+        .current_dir(tempdir);
+    Ok(cmd)
+}
+
+#[test]
+fn test_dtlto_bad_jobs() -> Result<()> {
+    let tempdir = tempfile::tempdir()?;
+    dtlto_cmd(tempdir.path(), "not json")?
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("failed to read DTLTO jobs"));
+    sccache_command()
+        .arg("--dtlto")
+        .arg(tempdir.path().join("missing.json"))
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("failed to read DTLTO jobs"));
+    dtlto_cmd(tempdir.path(), r#"{"common": {"args": []}, "jobs": []}"#)?
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("no compiler in DTLTO jobs"));
+    dtlto_cmd(
+        tempdir.path(),
+        r#"{"common": {"args": ["cc"]}, "jobs": []}"#,
+    )?
+    .env("SCCACHE_DTLTO_JOBS", "0")
+    .assert()
+    .failure()
+    .stderr(predicate::str::contains("SCCACHE_DTLTO_JOBS=0"));
+    Ok(())
+}
+
+/// A `cc` that sccache accepts, since it detects and preprocesses through the
+/// real one, but that exits with 7 when it compiles `fail.c`.
+#[cfg(unix)]
+fn failing_cc(dir: &Path) -> Result<Option<std::path::PathBuf>> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let Ok(cc) = which::which("cc") else {
+        warn!("No cc found, skipping test");
+        return Ok(None);
+    };
+    let wrapper = dir.join("bin").join("cc");
+    fs::create_dir_all(dir.join("bin"))?;
+    fs::write(
+        &wrapper,
+        format!(
+            "#!/bin/sh\ncase \" $* \" in *\" -E \"*) ;; *\" fail.c \"*) exit 7 ;; esac\nexec '{}' \"$@\"\n",
+            cc.display()
+        ),
+    )?;
+    fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755))?;
+    Ok(Some(wrapper))
+}
+
+/// The `(hits, misses)` of C/C++ compilations since the stats were zeroed.
+#[cfg(unix)]
+fn c_cache_stats() -> Result<(u64, u64)> {
+    let output = sccache_command()
+        .args(["--show-stats", "--stats-format=json"])
+        .output()?;
+    let stats: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+    let count = |what: &str| {
+        stats["stats"][what]["counts"]["C/C++"]
+            .as_u64()
+            .unwrap_or(0)
+    };
+    Ok((count("cache_hits"), count("cache_misses")))
+}
+
+/// A failing job fails the command with its exit code, and no job after it
+/// starts.
+#[test]
+#[cfg(unix)]
+fn test_dtlto_failing_job_stops_the_queue() -> Result<()> {
+    let tempdir = tempfile::tempdir()?;
+    let dir = tempdir.path();
+    let Some(cc) = failing_cc(dir)? else {
+        return Ok(());
+    };
+    fs::write(dir.join("good.c"), "int good;\n")?;
+    fs::write(dir.join("fail.c"), "int fail;\n")?;
+    let jobs = |first: &str| {
+        serde_json::json!({
+            "common": {"args": [cc, "-c"]},
+            "jobs": [
+                {"args": [first, "-o", "first.o"]},
+                {"args": ["good.c", "-o", "second.o"]},
+                {"args": ["good.c", "-o", "third.o"]},
+            ],
+        })
+        .to_string()
+    };
+    let later_jobs_ran = || dir.join("second.o").exists() || dir.join("third.o").exists();
+
+    stop_sccache()?;
+    dtlto_cmd(dir, &jobs("good.c"))?
+        .env("SCCACHE_DTLTO_JOBS", "1")
+        .assert()
+        .success();
+    assert!(dir.join("second.o").exists() && dir.join("third.o").exists());
+    fs::remove_file(dir.join("second.o"))?;
+    fs::remove_file(dir.join("third.o"))?;
+
+    dtlto_cmd(dir, &jobs("fail.c"))?
+        .env("SCCACHE_DTLTO_JOBS", "1")
+        .assert()
+        .code(7);
+    assert!(!later_jobs_ran());
+    stop_sccache()?;
+    Ok(())
+}
+
+/// The files a job lists in `inputs` after its module and index (the modules
+/// it imports from), and the common inputs, are part of the cache key.
+#[test]
+#[cfg(unix)]
+fn test_dtlto_inputs_are_hashed() -> Result<()> {
+    let tempdir = tempfile::tempdir()?;
+    let dir = tempdir.path();
+    let Some(cc) = failing_cc(dir)? else {
+        return Ok(());
+    };
+    fs::write(dir.join("good.c"), "int good;\n")?;
+    fs::write(dir.join("imported"), "1")?;
+    fs::write(dir.join("profile"), "1")?;
+    let jobs = serde_json::json!({
+        "common": {"args": [cc, "-c"], "inputs": ["profile"]},
+        "jobs": [{
+            "args": ["good.c", "-o", "good.o"],
+            "inputs": ["good.c", "good.c", "imported"],
+        }],
+    })
+    .to_string();
+    let run = |expected: (u64, u64)| -> Result<()> {
+        sccache_command().arg("--zero-stats").assert().success();
+        dtlto_cmd(dir, &jobs)?.assert().success();
+        assert_eq!(expected, c_cache_stats()?);
+        Ok(())
+    };
+
+    stop_sccache()?;
+    dtlto_cmd(dir, &jobs)?.assert().success();
+    run((1, 0))?;
+    fs::write(dir.join("imported"), "2")?;
+    run((0, 1))?;
+    fs::write(dir.join("profile"), "2")?;
+    run((0, 1))?;
+    run((1, 0))?;
+    fs::remove_file(dir.join("imported"))?;
+    dtlto_cmd(dir, &jobs)?
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("failed to hash the inputs"));
+    stop_sccache()?;
+    Ok(())
+}
+
+/// An empty entry file reads as a valid, empty entry.
+fn write_empty_preprocessor_entry(cache_dir: &Path) -> Result<String> {
+    let entries_dir = cache_dir.join("preprocessor");
+    fs::create_dir_all(&entries_dir)?;
+    let entry = entries_dir.join("entry");
+    fs::write(&entry, b"")?;
+    let expected = format!("Showing preprocessor entry file {}", entry.display());
+    Ok(expected)
+}
+
+fn debug_preprocessor_cache_cmd(tempdir: &Path) -> Command {
+    let mut cmd = sccache_command();
+    // Keep any user config out, and on Linux point the default cache dir
+    // somewhere empty.
+    cmd.arg("--debug-preprocessor-cache")
+        .env_remove("SCCACHE_DIR")
+        .env("SCCACHE_CONF", tempdir.join("missing-config"))
+        .env("XDG_CACHE_HOME", tempdir.join("xdg-cache"));
+    cmd
+}
+
+#[test]
+fn test_debug_preprocessor_cache_uses_sccache_dir() -> Result<()> {
+    let tempdir = tempfile::tempdir()?;
+    let cache_dir = tempdir.path().join("cache");
+    let expected = write_empty_preprocessor_entry(&cache_dir)?;
+
+    debug_preprocessor_cache_cmd(tempdir.path())
+        .env("SCCACHE_DIR", &cache_dir)
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(expected));
+
+    Ok(())
+}
+
+#[test]
+fn test_debug_preprocessor_cache_uses_config_disk_dir() -> Result<()> {
+    let tempdir = tempfile::tempdir()?;
+    let cache_dir = tempdir.path().join("cache");
+    let expected = write_empty_preprocessor_entry(&cache_dir)?;
+    let config = tempdir.path().join("config");
+    // TOML literal string, so Windows backslashes are not escapes.
+    fs::write(
+        &config,
+        format!("[cache.disk]\ndir = '{}'\n", cache_dir.display()),
+    )?;
+
+    debug_preprocessor_cache_cmd(tempdir.path())
+        .env("SCCACHE_CONF", &config)
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(expected));
+
+    Ok(())
+}
+
+#[test]
+fn test_clap_output_and_exit_codes() {
+    sccache_command()
+        .arg("--version")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(env!("CARGO_PKG_VERSION")))
+        .stderr("");
+
+    sccache_command()
+        .arg("--help")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Usage:"));
+
+    sccache_command()
+        .arg("--no-such-option")
+        .assert()
+        .code(2)
+        .stdout("")
+        .stderr(predicate::str::contains("--no-such-option"));
 }

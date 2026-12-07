@@ -222,6 +222,7 @@ counted_array!(pub static ARGS: [ArgInfo<gcc::ArgData>; _] = [
     take_arg!("-dsym-dir", OsString, CanBeSeparated, TooHard),
     take_arg!("-dumpdir", OsString, CanBeSeparated, TooHard),
     flag!("-emit-pch", PassThroughFlag),
+    take_arg!("-fauto-profile", PathBuf, Concatenated(b'='), ExtraHashFile),
     flag!("-fbuiltin-module-map", TooHardFlag),
     take_arg!("-fcodegen-data-generate", OsString, Concatenated(b'='), TooHard),
     flag!("-fcolor-diagnostics", DiagnosticsColorFlag),
@@ -244,20 +245,25 @@ counted_array!(pub static ARGS: [ArgInfo<gcc::ArgData>; _] = [
     take_arg!("-fmodules-user-build-path", OsString, Separated, TooHard),
     take_arg!("-fms-secure-hotpatch-functions-file", PathBuf, Concatenated(b'='), ExtraHashFile),
     flag!("-fno-color-diagnostics", NoDiagnosticsColorFlag),
+    flag!("-fno-cxx-modules", PassThroughFlag),
     flag!("-fno-integrated-as", NoIntegratedAs),
     flag!("-fno-pch-timestamp", PassThroughFlag),
     flag!("-fno-profile-instr-generate", TooHardFlag),
     flag!("-fno-profile-instr-use", TooHardFlag),
+    take_arg!("-fobjc-dispatch-method", OsString, Concatenated(b'='), PassThrough),
+    flag!("-fopenmp", PassThroughFlag),
     take_arg!("-foptimization-record-file", OsString, Concatenated(b'='), TooHard),
     take_arg!("-foptimization-record-passes", OsString, Concatenated(b'='), PassThrough),
     take_arg!("-fpass-plugin", PathBuf, Concatenated(b'='), ExtraHashFile),
     take_arg!("-fplugin", PathBuf, CanBeConcatenated(b'='), ExtraHashFile),
     flag!("-fprebuilt-implicit-modules", TooHardFlag),
     take_arg!("-fprebuilt-module-path", OsString, Concatenated, TooHard),
-    flag!("-fprofile-instr-generate", ProfileGenerate),
+    take_arg!("-fprofile-instr-generate", OsString, Concatenated(b'='), ProfileGenerateWithPath),
     // Note: the PathBuf argument is optional
     take_arg!("-fprofile-instr-use", PathBuf, Concatenated(b'='), ClangProfileUse),
+    take_arg!("-fprofile-list", PathBuf, Concatenated(b'='), ExtraHashFile),
     take_arg!("-fprofile-remapping-file", PathBuf, Concatenated(b'='), ExtraHashFile),
+    take_arg!("-fprofile-sample-use", PathBuf, Concatenated(b'='), ExtraHashFile),
     // Note: this overrides the -fprofile-use option in gcc.rs.
     take_arg!("-fprofile-use", PathBuf, Concatenated(b'='), ClangProfileUse),
     take_arg!("-frandomize-layout-seed-file", PathBuf, Concatenated(b'='), ExtraHashFile),
@@ -266,7 +272,9 @@ counted_array!(pub static ARGS: [ArgInfo<gcc::ArgData>; _] = [
     take_arg!("-fsanitize-system-ignorelist", PathBuf, Concatenated(b'='), ExtraHashFile),
     take_arg!("-fsave-optimization-record", OsString, Concatenated(b'='), TooHard),
     take_arg!("-fthin-link-bitcode", OsString, Concatenated(b'='), TooHard),
-    take_arg!("-ftime-trace", OsString, Concatenated(b'='), TooHard),
+    take_arg!("-fthinlto-index", PathBuf, Concatenated(b'='), ThinLtoIndex),
+    // The trace is a side file that doesn't affect the object; a cache hit just produces no trace.
+    take_arg!("-ftime-trace", OsString, Concatenated(b'='), PassThrough),
     flag!("-fuse-ctor-homing", PassThroughFlag),
     take_arg!("-fxray-always-instrument", PathBuf, Concatenated(b'='), ExtraHashFile),
     take_arg!("-fxray-attr-list", PathBuf, Concatenated(b'='), ExtraHashFile),
@@ -278,6 +286,7 @@ counted_array!(pub static ARGS: [ArgInfo<gcc::ArgData>; _] = [
     take_arg!("-ivfsoverlay", PathBuf, CanBeSeparated, PreprocessorArgumentPath),
     take_arg!("-load", PathBuf, Separated, ExtraHashFile),
     flag!("-mconstructor-aliases", PassThroughFlag),
+    take_arg!("-meabi", OsString, Separated, PassThrough),
     take_arg!("-mllvm", OsString, Separated, PassThrough),
     take_arg!("-mmlir", OsString, Separated, PassThrough),
     take_arg!("-module-dependency-dir", OsString, Separated, TooHard),
@@ -287,6 +296,7 @@ counted_array!(pub static ARGS: [ArgInfo<gcc::ArgData>; _] = [
     // Note: this is ROCm clang specific. Parallelism level shouldn't affect output.
     take_arg!("-parallel-jobs", OsString, Concatenated(b'='), Unhashed),
     take_arg!("-plugin-arg", OsString, Concatenated(b'-'), PassThrough),
+    take_arg!("-resource-dir", PathBuf, CanBeSeparated(b'='), PassThroughPath),
     take_arg!("-save-stats", OsString, Concatenated(b'='), TooHard),
     take_arg!("-target", OsString, Separated, PassThrough),
     flag!("-verify", PreprocessorArgumentFlag),
@@ -389,6 +399,28 @@ mod test {
             version: Some("\"FreeBSD Clang 14.0.5 (https://github.com/llvm/llvm-project.git llvmorg-14.0.5-0-gc12386ae247c)\"".to_string()),
             assembler_digest: None,
         }.is_minversion(14)); // is_appleclang wins
+    }
+
+    #[test]
+    fn test_parse_arguments_resource_dir() {
+        let a = parses!(
+            "-c",
+            "foo.c",
+            "-o",
+            "foo.o",
+            "-resource-dir",
+            "/usr/lib/clang/15"
+        );
+        assert_eq!(ovec!["-resource-dir", "/usr/lib/clang/15"], a.common_args);
+
+        let a = parses!(
+            "-c",
+            "foo.c",
+            "-o",
+            "foo.o",
+            "-resource-dir=/usr/lib/clang/15"
+        );
+        assert_eq!(ovec!["-resource-dir", "/usr/lib/clang/15"], a.common_args);
     }
 
     #[test]
@@ -791,6 +823,31 @@ mod test {
     }
 
     #[test]
+    fn test_parse_arguments_time_trace() {
+        for flag in [
+            "-ftime-trace",
+            "-ftime-trace=trace.json",
+            "-ftime-trace-granularity=50",
+            "-ftime-trace-verbose",
+        ] {
+            let a = parses!("-c", "foo.c", "-o", "foo.o", flag);
+            assert_eq!(ovec![flag], a.common_args, "{flag}");
+            assert!(a.preprocessor_args.is_empty(), "{flag}");
+            assert_eq!(1, a.outputs.len(), "{flag}");
+            assert_map_contains!(
+                a.outputs,
+                (
+                    "obj",
+                    ArtifactDescriptor {
+                        path: PathBuf::from("foo.o"),
+                        optional: false
+                    }
+                )
+            );
+        }
+    }
+
+    #[test]
     fn test_parse_arguments_integrated_as() {
         assert!(!parses!("-c", "foo.c", "-o", "foo.o").uses_external_assembler);
         for flag in ["-fno-integrated-as", "-no-integrated-as"] {
@@ -900,6 +957,15 @@ mod test {
     }
 
     #[test]
+    fn test_parse_meabi() {
+        // The Linux kernel passes `-meabi gnu` on 32-bit ARM; `gnu` is the
+        // option's value, not a second input file.
+        let a = parses!("-c", "foo.c", "-o", "foo.o", "-meabi", "gnu");
+        assert_eq!(Some("foo.c"), a.input.to_str());
+        assert_eq!(ovec!["-meabi", "gnu"], a.common_args);
+    }
+
+    #[test]
     fn test_parse_xclang_llvm_stuff() {
         let a = parses!(
             "-c",
@@ -954,6 +1020,18 @@ mod test {
             ovec!["-fexperimental-assignment-tracking=disabled"],
             b.common_args
         );
+    }
+
+    #[test]
+    fn test_parse_xclang_fopenmp() {
+        // Apple clang's driver rejects -fopenmp, so CMake's FindOpenMP passes it to the
+        // frontend as `-Xclang -fopenmp`. It changes the generated code, so it must stay in
+        // the hashed common args.
+        let a = parses!("-c", "foo.c", "-o", "foo.o", "-Xclang", "-fopenmp");
+        assert_eq!(ovec!["-Xclang", "-fopenmp"], a.common_args);
+
+        let b = parses!("-c", "foo.c", "-o", "foo.o", "-fopenmp");
+        assert_eq!(ovec!["-fopenmp"], b.common_args);
     }
 
     #[test]
@@ -1038,6 +1116,12 @@ mod test {
     }
 
     #[test]
+    fn test_parse_xclang_fno_cxx_modules() {
+        let a = parses!("-c", "foo.c", "-o", "foo.o", "-Xclang", "-fno-cxx-modules");
+        assert_eq!(ovec!["-Xclang", "-fno-cxx-modules"], a.common_args);
+    }
+
+    #[test]
     fn test_parse_xclang_fno_pch_timestamp() {
         let a = parses!(
             "-c",
@@ -1073,6 +1157,22 @@ mod test {
     fn test_parse_xclang_mrelax_all() {
         let a = parses!("-c", "foo.c", "-o", "foo.o", "-Xclang", "-mrelax-all");
         assert_eq!(ovec!["-Xclang", "-mrelax-all"], a.common_args);
+    }
+
+    #[test]
+    fn test_parse_xclang_fobjc_dispatch_method() {
+        let a = parses!(
+            "-c",
+            "foo.c",
+            "-o",
+            "foo.o",
+            "-Xclang",
+            "-fobjc-dispatch-method=legacy"
+        );
+        assert_eq!(
+            ovec!["-Xclang", "-fobjc-dispatch-method=legacy"],
+            a.common_args
+        );
     }
 
     #[test]
@@ -1130,6 +1230,118 @@ mod test {
     }
 
     #[test]
+    fn test_parse_thinlto_backend() {
+        // The command lld's DTLTO distributor runs for one backend job.
+        let a = parses!(
+            "-c",
+            "-O2",
+            "a.o",
+            "-fthinlto-index=a.1.10.native.o.thinlto.bc",
+            "-o",
+            "a.1.10.native.o"
+        );
+        assert_eq!(Language::LlvmIr, a.language);
+        assert_eq!(Some("a.o"), a.input.to_str());
+        assert_eq!(ovec!["-O2"], a.common_args);
+        assert_eq!(
+            ovec!["-fthinlto-index=a.1.10.native.o.thinlto.bc"],
+            a.unhashed_args
+        );
+        assert_eq!(
+            ovec![
+                std::env::current_dir()
+                    .unwrap()
+                    .join("a.1.10.native.o.thinlto.bc")
+            ],
+            a.extra_hash_files
+        );
+        assert!(!a.language.needs_c_preprocessing());
+    }
+
+    #[test]
+    fn test_parse_x_ir() {
+        let a = parses!(
+            "-c",
+            "-x",
+            "ir",
+            "a.o",
+            "-fthinlto-index=a.bc",
+            "-o",
+            "a.native.o"
+        );
+        assert_eq!(Language::LlvmIr, a.language);
+        let a = parses!("-c", "-x", "ir", "a.bc", "-o", "a.o");
+        assert_eq!(Language::LlvmIr, a.language);
+        assert!(a.extra_hash_files.is_empty());
+    }
+
+    #[test]
+    fn test_parse_thinlto_index_non_ir() {
+        assert_eq!(
+            CompilerArguments::CannotCache("-fthinlto-index with a non-IR input", None),
+            parse_arguments_(stringvec![
+                "-c",
+                "foo.c",
+                "-fthinlto-index=foo.bc",
+                "-o",
+                "foo.o"
+            ])
+        );
+        assert_eq!(
+            CompilerArguments::CannotCache("-fthinlto-index", None),
+            parse_arguments_(stringvec![
+                "-c",
+                "a.o",
+                "-Xclang",
+                "-fthinlto-index=a.bc",
+                "-o",
+                "a.native.o"
+            ])
+        );
+        assert_eq!(
+            CompilerArguments::CannotCache("-fthinlto-index with a non-IR input", None),
+            parse_arguments_(stringvec![
+                "-c",
+                "-x",
+                "c",
+                "a.o",
+                "-fthinlto-index=a.bc",
+                "-o",
+                "a.native.o"
+            ])
+        );
+    }
+
+    #[test]
+    fn test_parse_thinlto_index_ir_inputs() {
+        for input in ["a.o", "a.obj", "a.bc", "a.ll"] {
+            let a = parses!(
+                "-c",
+                input,
+                "-fthinlto-index=a.thinlto.bc",
+                "-o",
+                "a.native.o"
+            );
+            assert_eq!(Language::LlvmIr, a.language, "{input}");
+        }
+    }
+
+    #[test]
+    fn test_parse_x_ir_is_clang_only() {
+        let args = ["-c", "-x", "ir", "a.bc", "-o", "a.o"].map(OsString::from);
+        assert_eq!(
+            CompilerArguments::CannotCache("-x", None),
+            gcc::parse_arguments(
+                &args,
+                ".".as_ref(),
+                &gcc::ARGS[..],
+                false,
+                CCompilerKind::Gcc
+            )
+        );
+    }
+
+    #[test]
     fn test_parse_color_diags() {
         let a = parses!("-c", "foo.c", "-o", "foo.o", "-fcolor-diagnostics");
         assert_eq!(a.color_mode, ColorMode::On);
@@ -1155,6 +1367,15 @@ mod test {
             ovec![std::env::current_dir().unwrap().join("foo.profdata")],
             a.extra_hash_files
         );
+    }
+
+    #[test]
+    fn test_parse_arguments_profile_instr_generate_with_path() {
+        let flag = "-fprofile-instr-generate=foo.profraw";
+        let a = parses!("-c", "foo.c", flag);
+
+        assert!(a.profile_generate);
+        assert_eq!(ovec![flag], a.common_args);
     }
 
     #[test]
@@ -1188,6 +1409,16 @@ mod test {
             ovec![std::env::current_dir().unwrap().join("default.profdata")],
             a.extra_hash_files
         );
+    }
+
+    #[test]
+    fn test_parse_arguments_sample_profile_with_no_argument() {
+        for flag in ["-fauto-profile", "-fprofile-sample-use"] {
+            let a = parses!("-c", "foo.c", "-o", "foo.o", flag);
+
+            assert_eq!(ovec![flag], a.common_args);
+            assert!(a.extra_hash_files.is_empty());
+        }
     }
 
     #[test]
@@ -1316,8 +1547,6 @@ mod test {
             ),
             (&["-fthin-link-bitcode"], "-fthin-link-bitcode"),
             (&["-fthin-link-bitcode=foo.bc"], "-fthin-link-bitcode"),
-            (&["-ftime-trace"], "-ftime-trace"),
-            (&["-ftime-trace=trace.json"], "-ftime-trace"),
             (
                 &["-module-dependency-dir", "/tmp/moddeps"],
                 "-module-dependency-dir",
@@ -1351,7 +1580,10 @@ mod test {
             "-fmodule-map-file=module.modulemap",
             "-fms-secure-hotpatch-functions-file=hotpatch.txt",
             "-fpass-plugin=plugin.so",
+            "-fauto-profile=auto.prof",
+            "-fprofile-list=funcs.txt",
             "-fprofile-remapping-file=remap.txt",
+            "-fprofile-sample-use=sample.prof",
             "-frandomize-layout-seed-file=seed.txt",
             "-fsanitize-system-ignorelist=list.txt",
             "-fxray-always-instrument=always.txt",
@@ -1366,7 +1598,10 @@ mod test {
                 "-fmodule-map-file=module.modulemap",
                 "-fms-secure-hotpatch-functions-file=hotpatch.txt",
                 "-fpass-plugin=plugin.so",
+                "-fauto-profile=auto.prof",
+                "-fprofile-list=funcs.txt",
                 "-fprofile-remapping-file=remap.txt",
+                "-fprofile-sample-use=sample.prof",
                 "-frandomize-layout-seed-file=seed.txt",
                 "-fsanitize-system-ignorelist=list.txt",
                 "-fxray-always-instrument=always.txt",
@@ -1383,7 +1618,10 @@ mod test {
                 cwd.join("module.modulemap"),
                 cwd.join("hotpatch.txt"),
                 cwd.join("plugin.so"),
+                cwd.join("auto.prof"),
+                cwd.join("funcs.txt"),
                 cwd.join("remap.txt"),
+                cwd.join("sample.prof"),
                 cwd.join("seed.txt"),
                 cwd.join("list.txt"),
                 cwd.join("always.txt"),
@@ -1648,6 +1886,7 @@ mod test {
             extra_hash_files: vec![],
             uses_external_assembler: false,
             msvc_show_includes: false,
+            msvc_explicit_language: false,
             profile_generate: false,
             color_mode: ColorMode::Auto,
             suppress_rewrite_includes_only: false,
